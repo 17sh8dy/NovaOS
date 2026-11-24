@@ -61,6 +61,8 @@ Later: USB hubs and storage, networking, GPU, real-hardware testing on a USB sti
 * **First real run (2026-11-24):** chip found, link up at 1000 Mb/s full duplex, frames received, but no DHCP lease.
   Then added: automatic transmit FIFO (TxConfig bit 7) and, on RTL8168G+, receive gate open, FIFO thresholds,
   packet-filter reset; `ip` shows the card's own counters, status bits and the last frames in and out.
+* **Second run:** the card sent and received (TOK, ROK) but frames read as zeros: PCIe No Snoop DMA vs the CPU cache.
+  Now turned off in the card's PCIe Device Control, plus CLFLUSH around buffers and descriptors.
 * **Cannot be tested in QEMU** (QEMU emulates no RTL8168; the virtio tests still pass). Every step logs: `rtl8168: ...
   RTL8168H/8111H (version id 0x541)`, `PHY via OCP: BMCR ..., BMSR ...`, `link up, 1000 Mb/s, full duplex` or `no link
   yet`, then `net: Realtek ... up, MAC ...` and the DHCP lease. A photo of those lines is the bug report.

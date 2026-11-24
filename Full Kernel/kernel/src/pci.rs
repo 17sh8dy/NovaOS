@@ -111,6 +111,40 @@ pub fn bar_memory(d: &PciDevice, index: u8) -> Option<u64> {
     (base != 0).then_some(base)
 }
 
+/// The configuration-space offset of capability `id` (0x10 = PCI Express), if the device has it.
+pub fn find_capability(d: &PciDevice, id: u8) -> Option<u8> {
+    if read32(d.bus, d.device, d.function, 0x04) >> 16 & 0x10 == 0 {
+        return None; // no capability list
+    }
+    let mut ptr = (read32(d.bus, d.device, d.function, 0x34) & 0xFC) as u8;
+    for _ in 0..48 {
+        if ptr < 0x40 {
+            return None;
+        }
+        let v = read32(d.bus, d.device, d.function, ptr);
+        if v as u8 == id {
+            return Some(ptr);
+        }
+        ptr = (v >> 8) as u8 & 0xFC;
+    }
+    None
+}
+
+/// PCI Express: stops the device marking its DMA "No Snoop" (which skips the CPU caches, so the CPU
+/// and the device would see different data). Returns the Device Control value before, if changed.
+/// A runtime setting: a reset or power cycle restores the firmware's value.
+pub fn disable_no_snoop(d: &PciDevice) -> Option<u16> {
+    const NO_SNOOP: u32 = 1 << 11;
+    let cap = find_capability(d, 0x10)?;
+    let v = read32(d.bus, d.device, d.function, cap + 8);
+    if v & NO_SNOOP == 0 {
+        return None;
+    }
+    // Only Device Control (low half); Device Status bits are write-1-to-clear, so write zeros there.
+    write32(d.bus, d.device, d.function, cap + 8, v & 0xFFFF & !NO_SNOOP);
+    Some(v as u16)
+}
+
 /// Turns on memory-space decoding and bus mastering (DMA) for a device.
 pub fn enable_dma(d: &PciDevice) {
     let cmd = read32(d.bus, d.device, d.function, 0x04);

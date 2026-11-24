@@ -16,6 +16,12 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
   RTL8168G+ the receive gate is opened, the FIFO thresholds set and the packet filter reset (what Linux's `r8169`
   does). `ip` now also shows `card: N frames queued, M sent by the card ...`, the card's status bits (TOK = it sent
   something, TER = a send error), and the last 4 frames in and out. A photo of `ip` tells where it stops.
+* **Second run (commit 811eba8):** 23 queued / 23 sent by the card (TOK), 16 received (ROK), 0 errors, but every
+  received frame read as **all zeros** (`type 0x0000`) and still no DHCP lease. Diagnosis: the card's DMA uses PCIe
+  "No Snoop" (bypasses the CPU caches), so the CPU read stale zeros and the card likely sent stale bytes. Fix (next
+  stick): `pci::disable_no_snoop` clears Device Control bit 11 (runtime only), and the driver CLFLUSHes buffers and
+  descriptors around every transfer. Also seen that boot: `usb: port 14: Evaluate Context failed` (the Razer mouse;
+  worked on earlier boots): intermittent, not investigated yet.
 
 ## 2026-11-24: Realtek RTL8168/8111 driver (written, NOT yet tried on the ASUS)
 

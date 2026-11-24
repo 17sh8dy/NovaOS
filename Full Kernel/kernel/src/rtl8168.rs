@@ -27,6 +27,19 @@ fn direct() -> u64 {
     bootdata::info().physical_memory_offset
 }
 
+/// Writes back and drops the CPU cache lines covering `len` bytes at `virt`, so the card and the CPU
+/// see the same bytes even if the card's DMA does not snoop the caches.
+fn flush(virt: u64, len: usize) {
+    let mut line = virt & !63;
+    while line < virt + len as u64 {
+        // SAFETY: CLFLUSH only affects caching of memory we own; it never changes its contents.
+        unsafe { core::arch::asm!("clflush [{0}]", in(reg) line, options(nostack, preserves_flags)) };
+        line += 64;
+    }
+    // SAFETY: a fence; orders the flushes before what follows.
+    unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
+}
+
 pub struct Rtl8168 {
     pub mac: [u8; 6],
     regs: u64,
@@ -133,8 +146,10 @@ impl Rtl8168 {
     /// Takes back transmit descriptors the card has finished with.
     fn reclaim(&mut self) {
         while self.tx_clean != self.tx_next {
+            let d = self.tx_ring + self.tx_clean as u64 * rt::DESC_BYTES;
+            flush(d, rt::DESC_BYTES as usize);
             // SAFETY: descriptor of our transmit ring.
-            let opts1 = unsafe { ((self.tx_ring + self.tx_clean as u64 * rt::DESC_BYTES) as *const u32).read_volatile() };
+            let opts1 = unsafe { (d as *const u32).read_volatile() };
             if opts1 & rt::OWN != 0 {
                 break;
             }
@@ -184,6 +199,12 @@ impl Rtl8168 {
         }
         pci::enable_dma(d);
         pci::disable_intx(d);
+        // Realtek cards may DMA with "No Snoop", skipping the CPU caches: the CPU then reads stale
+        // zeros instead of received frames and the card sends stale bytes. Turn it off (until power-off).
+        match pci::disable_no_snoop(d) {
+            Some(before) => kprintln!("rtl8168: PCIe No Snoop was on (DevCtl {before:#06x}): turned off"),
+            None => kprintln!("rtl8168: PCIe No Snoop already off"),
+        }
         let regs = vm::map_mmio(base, 256).map_err(|_| "could not map the registers")?;
         let mut nic = Self {
             mac: [0; 6],
@@ -260,8 +281,14 @@ impl Rtl8168 {
                 ((t + 4) as *mut u32).write_volatile(0);
                 ((t + 8) as *mut u64).write_volatile(nic.tx_bufs[i]);
             }
+            // Nothing of the buffers or descriptors may linger in the cache (a dirty line written
+            // back later would overwrite what the card put there).
+            flush(direct() + nic.rx_bufs[i], BUF);
+            flush(direct() + nic.tx_bufs[i], BUF);
         }
         fence(Ordering::SeqCst);
+        flush(nic.rx_ring, RING * rt::DESC_BYTES as usize);
+        flush(nic.tx_ring, RING * rt::DESC_BYTES as usize);
 
         // Configure (config registers unlocked only for this).
         nic.w8(rt::CFG9346, rt::CFG9346_UNLOCK);
@@ -322,15 +349,20 @@ impl Rtl8168 {
         loop {
             let i = self.rx_next;
             let d = self.rx_ring + i as u64 * rt::DESC_BYTES;
-            fence(Ordering::SeqCst);
+            flush(d, rt::DESC_BYTES as usize);
             // SAFETY: descriptor `i` of our receive ring.
             let opts1 = unsafe { (d as *const u32).read_volatile() };
             let frame = match rt::rx_status(opts1) {
                 RxStatus::Pending => return None,
                 RxStatus::Frame(len) if len <= BUF => {
                     self.rx_frames += 1;
+                    // Read what the card wrote to memory, not an old cached copy.
+                    flush(direct() + self.rx_bufs[i], len);
                     // SAFETY: the NIC wrote `len` bytes into buffer `i` (ours, BUF bytes long).
-                    Some(unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, len) }.to_vec())
+                    let data = unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, len) }.to_vec();
+                    // Drop the lines we just pulled in, so the next frame is read fresh too.
+                    flush(direct() + self.rx_bufs[i], len);
+                    Some(data)
                 }
                 _ => {
                     self.rx_errors += 1;
@@ -341,6 +373,7 @@ impl Rtl8168 {
             fence(Ordering::SeqCst);
             // SAFETY: as above.
             unsafe { (d as *mut u32).write_volatile(rt::rx_desc(BUF as u32, i == RING - 1)) };
+            flush(d, rt::DESC_BYTES as usize);
             self.rx_next = (i + 1) % RING;
             if frame.is_some() {
                 return frame;
@@ -361,11 +394,13 @@ impl Rtl8168 {
         let i = self.tx_next;
         // SAFETY: buffer `i` is ours and the NIC is done with it (checked above).
         unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), (direct() + self.tx_bufs[i]) as *mut u8, frame.len()) };
+        // The frame must be in memory, not only in the cache, before the card reads it.
+        flush(direct() + self.tx_bufs[i], frame.len());
         let d = self.tx_ring + i as u64 * rt::DESC_BYTES;
         fence(Ordering::SeqCst);
         // SAFETY: descriptor `i` of our transmit ring; the ownership bit is in this write.
         unsafe { (d as *mut u32).write_volatile(rt::tx_desc(frame.len(), i == RING - 1)) };
-        fence(Ordering::SeqCst);
+        flush(d, rt::DESC_BYTES as usize);
         self.tx_next = (i + 1) % RING;
         self.tx_queued += 1;
         self.w8(rt::TX_POLL, rt::TX_POLL_NPQ);
