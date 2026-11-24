@@ -8,6 +8,15 @@ detail; this page is the orientation + current state.
 Machine-specific details (the signing machine's address, drive letters, which PC) are NOT in git (public
 repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignored). Read it too.
 
+## 2026-11-24 (later): first Realtek run on the ASUS, and the fix attempt
+
+* **First run (commit 31d24a1):** RTL8168H/8111H found (06:00.0, MAC f0:2f:74:..), **link up 1000 Mb/s full duplex**,
+  0 receive errors, 8 frames received, but **no DHCP lease** (so ping/dns had nothing to use). Sending was the suspect.
+* **Fix attempt (next stick):** TxConfig gets the automatic-FIFO bit (Linux sets it on RTL8168E-VL and newer), and on
+  RTL8168G+ the receive gate is opened, the FIFO thresholds set and the packet filter reset (what Linux's `r8169`
+  does). `ip` now also shows `card: N frames queued, M sent by the card ...`, the card's status bits (TOK = it sent
+  something, TER = a send error), and the last 4 frames in and out. A photo of `ip` tells where it stops.
+
 ## 2026-11-24: Realtek RTL8168/8111 driver (written, NOT yet tried on the ASUS)
 
 * `crates/realtek` + `kernel/src/rtl8168.rs` (see `docs/ROADMAP.md`, "Realtek RTL8168/8111 driver"). QEMU cannot

@@ -41,6 +41,10 @@ pub struct Rtl8168 {
     tx_next: usize,
     tx_clean: usize,
     pub rx_errors: u64,
+    /// Frames handed to the card, and frames the card says it has sent (OWN cleared).
+    tx_queued: u64,
+    tx_done: u64,
+    rx_frames: u64,
 }
 
 impl Rtl8168 {
@@ -92,6 +96,78 @@ impl Rtl8168 {
         interrupts::wait_until(10, || self.r32(port) & rt::PHY_FLAG == 0)
     }
 
+    /// Writes one of the MAC's internal (ERI) registers.
+    fn eri_write(&self, addr: u16, value: u32) -> bool {
+        self.w32(rt::ERIDR, value);
+        self.w32(rt::ERIAR, rt::eri_write_cmd(addr));
+        interrupts::wait_until(10, || self.r32(rt::ERIAR) & rt::ERIAR_FLAG == 0)
+    }
+
+    fn eri_read(&self, addr: u16) -> Option<u32> {
+        self.w32(rt::ERIAR, rt::eri_read_cmd(addr));
+        interrupts::wait_until(10, || self.r32(rt::ERIAR) & rt::ERIAR_FLAG != 0).then(|| self.r32(rt::ERIDR))
+    }
+
+    /// RTL8168G and newer: what Linux's `r8169` does on these chips before enabling them:
+    /// open the receive gate, set the FIFO thresholds, reset the packet filter.
+    fn setup_8168g(&self) {
+        let misc = self.r32(rt::MISC);
+        if misc & rt::RXDV_GATED_EN != 0 {
+            kprintln!("rtl8168: the receive gate was closed (MISC {misc:#010x}): opening it");
+        }
+        self.w32(rt::MISC, misc & !rt::RXDV_GATED_EN);
+        let mut ok = true;
+        for (addr, value) in rt::FIFO_8168G {
+            ok &= self.eri_write(addr, value);
+        }
+        match self.eri_read(rt::ERI_PACKET_FILTER) {
+            Some(v) => {
+                ok &= self.eri_write(rt::ERI_PACKET_FILTER, v & !1);
+                ok &= self.eri_write(rt::ERI_PACKET_FILTER, v | 1);
+            }
+            None => ok = false,
+        }
+        kprintln!("rtl8168: RTL8168G+ setup (receive gate, FIFO, packet filter): {}", if ok { "done" } else { "some writes got no answer" });
+    }
+
+    /// Takes back transmit descriptors the card has finished with.
+    fn reclaim(&mut self) {
+        while self.tx_clean != self.tx_next {
+            // SAFETY: descriptor of our transmit ring.
+            let opts1 = unsafe { ((self.tx_ring + self.tx_clean as u64 * rt::DESC_BYTES) as *const u32).read_volatile() };
+            if opts1 & rt::OWN != 0 {
+                break;
+            }
+            self.tx_done += 1;
+            self.tx_clean = (self.tx_clean + 1) % RING;
+        }
+    }
+
+    /// Lines for `ip`: what the card has really done, and its status registers.
+    pub fn diagnostics(&mut self) -> Vec<String> {
+        self.reclaim();
+        let status = self.r16(rt::INTR_STATUS);
+        let mut bits = String::new();
+        rt::intr_text(status, &mut bits);
+        alloc::vec![
+            alloc::format!(
+                "card: {} frames queued, {} sent by the card, {} still waiting; {} received, {} receive errors",
+                self.tx_queued,
+                self.tx_done,
+                self.tx_queued - self.tx_done,
+                self.rx_frames,
+                self.rx_errors
+            ),
+            alloc::format!(
+                "card: status {status:#06x} ({bits}), cmd {:#04x}, txcfg {:#010x}, rxcfg {:#010x}, misc {:#010x}",
+                self.r8(rt::CHIP_CMD),
+                self.r32(rt::TX_CONFIG),
+                self.r32(rt::RX_CONFIG),
+                self.r32(rt::MISC)
+            ),
+        ]
+    }
+
     pub fn link(&self) -> rt::Link {
         rt::link(self.r8(rt::PHY_STATUS))
     }
@@ -122,6 +198,9 @@ impl Rtl8168 {
             tx_next: 0,
             tx_clean: 0,
             rx_errors: 0,
+            tx_queued: 0,
+            tx_done: 0,
+            rx_frames: 0,
         };
         let txc = nic.r32(rt::TX_CONFIG);
         if txc == 0xFFFF_FFFF {
@@ -194,14 +273,19 @@ impl Rtl8168 {
         nic.w32(rt::TX_DESC_LO, tx_ring as u32);
         nic.w32(rt::RX_DESC_HI, (rx_ring >> 32) as u32);
         nic.w32(rt::RX_DESC_LO, rx_ring as u32);
+        if nic.new_phy {
+            nic.setup_8168g();
+        }
         nic.w8(rt::CHIP_CMD, rt::CMD_TX_ENABLE | rt::CMD_RX_ENABLE);
         nic.w32(rt::RX_CONFIG, rt::rx_config(nic.xid));
-        nic.w32(rt::TX_CONFIG, rt::tx_config());
+        nic.w32(rt::TX_CONFIG, rt::tx_config(nic.xid));
         // All multicast groups (IPv4 needs none yet; this keeps the filter simple).
         nic.w32(rt::MAR0, 0xFFFF_FFFF);
         nic.w32(rt::MAR0 + 4, 0xFFFF_FFFF);
         nic.w8(rt::CFG9346, rt::CFG9346_LOCK);
         let _ = nic.r8(rt::CHIP_CMD); // flush posted writes
+        nic.w16(rt::INTR_STATUS, 0xFFFF); // start the status bits from clean, so `ip` shows what happened since
+        kprintln!("rtl8168: txcfg {:#010x}, rxcfg {:#010x}, cmd {:#04x}", nic.r32(rt::TX_CONFIG), nic.r32(rt::RX_CONFIG), nic.r8(rt::CHIP_CMD));
 
         nic.bring_up_phy();
         Ok(nic)
@@ -244,6 +328,7 @@ impl Rtl8168 {
             let frame = match rt::rx_status(opts1) {
                 RxStatus::Pending => return None,
                 RxStatus::Frame(len) if len <= BUF => {
+                    self.rx_frames += 1;
                     // SAFETY: the NIC wrote `len` bytes into buffer `i` (ours, BUF bytes long).
                     Some(unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, len) }.to_vec())
                 }
@@ -269,14 +354,7 @@ impl Rtl8168 {
             return false;
         }
         // Reclaim what the NIC has finished sending.
-        while self.tx_clean != self.tx_next {
-            // SAFETY: descriptor of our transmit ring.
-            let opts1 = unsafe { ((self.tx_ring + self.tx_clean as u64 * rt::DESC_BYTES) as *const u32).read_volatile() };
-            if opts1 & rt::OWN != 0 {
-                break;
-            }
-            self.tx_clean = (self.tx_clean + 1) % RING;
-        }
+        self.reclaim();
         if (self.tx_next + 1) % RING == self.tx_clean {
             return false;
         }
@@ -289,6 +367,7 @@ impl Rtl8168 {
         unsafe { (d as *mut u32).write_volatile(rt::tx_desc(frame.len(), i == RING - 1)) };
         fence(Ordering::SeqCst);
         self.tx_next = (i + 1) % RING;
+        self.tx_queued += 1;
         self.w8(rt::TX_POLL, rt::TX_POLL_NPQ);
         true
     }

@@ -265,9 +265,69 @@ pub fn build_udp(src: Ip, dst: Ip, src_port: u16, dst_port: u16, payload: &[u8])
     d
 }
 
+/// A one-line description of a frame, for diagnostics: e.g. `ARP who-has 10.0.2.2 tell 10.0.2.15`,
+/// `UDP 10.0.2.2:67 > 255.255.255.255:68 DHCP`, `ICMP 10.0.2.2 > 10.0.2.15 echo-reply`, `IPv6`, `type 0x88cc`.
+pub fn frame_summary(frame: &[u8]) -> alloc::string::String {
+    use alloc::format;
+    let Some(e) = parse_eth(frame) else { return format!("short frame ({} bytes)", frame.len()) };
+    let to = if e.dst == BROADCAST_MAC { "broadcast" } else if e.dst[0] & 1 != 0 { "multicast" } else { "unicast" };
+    match e.ethertype {
+        ETH_ARP => match parse_arp(e.payload) {
+            Some(a) if a.op == 1 => format!("ARP who-has {} tell {}", ip_text(a.tpa), ip_text(a.spa)),
+            Some(a) => format!("ARP {} is-at {}", ip_text(a.spa), mac_text(a.sha)),
+            None => alloc::string::String::from("ARP (malformed)"),
+        },
+        ETH_IPV4 => {
+            let Some(ip) = parse_ipv4(e.payload) else { return format!("IPv4 (bad header or fragment), {to}") };
+            match ip.proto {
+                PROTO_UDP => match parse_udp(ip.src, ip.dst, ip.payload) {
+                    Some(u) => {
+                        let what = match (u.src_port, u.dst_port) {
+                            (67, 68) | (68, 67) => " DHCP",
+                            (53, _) | (_, 53) => " DNS",
+                            _ => "",
+                        };
+                        format!("UDP {}:{} > {}:{}{what}", ip_text(ip.src), u.src_port, ip_text(ip.dst), u.dst_port)
+                    }
+                    None => format!("UDP {} > {} (bad checksum)", ip_text(ip.src), ip_text(ip.dst)),
+                },
+                PROTO_ICMP => {
+                    let kind = match parse_icmp(ip.payload).map(|i| i.kind) {
+                        Some(ICMP_ECHO_REQUEST) => "echo-request",
+                        Some(ICMP_ECHO_REPLY) => "echo-reply",
+                        Some(_) => "other",
+                        None => "bad",
+                    };
+                    format!("ICMP {} > {} {kind}", ip_text(ip.src), ip_text(ip.dst))
+                }
+                PROTO_TCP => format!("TCP {} > {}", ip_text(ip.src), ip_text(ip.dst)),
+                p => format!("IPv4 proto {p} {} > {}", ip_text(ip.src), ip_text(ip.dst)),
+            }
+        }
+        0x86DD => format!("IPv6, {to}"),
+        t => format!("type {t:#06x}, {to}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_name_what_matters() {
+        let me = [10, 0, 2, 15];
+        let arp = build_eth(BROADCAST_MAC, [2; 6], ETH_ARP, &build_arp(&Arp { op: 1, sha: [2; 6], spa: me, tha: [0; 6], tpa: [10, 0, 2, 2] }));
+        assert_eq!(frame_summary(&arp), "ARP who-has 10.0.2.2 tell 10.0.2.15");
+        let udp = build_udp(NO_IP, BROADCAST_IP, 68, 67, b"x");
+        let dhcp = build_eth(BROADCAST_MAC, [2; 6], ETH_IPV4, &build_ipv4(NO_IP, BROADCAST_IP, PROTO_UDP, 1, 64, &udp));
+        assert_eq!(frame_summary(&dhcp), "UDP 0.0.0.0:68 > 255.255.255.255:67 DHCP");
+        let echo = build_icmp_echo(ICMP_ECHO_REPLY, 1, 1, b"");
+        let ping = build_eth([2; 6], [3; 6], ETH_IPV4, &build_ipv4([10, 0, 2, 2], me, PROTO_ICMP, 1, 64, &echo));
+        assert_eq!(frame_summary(&ping), "ICMP 10.0.2.2 > 10.0.2.15 echo-reply");
+        assert_eq!(frame_summary(&build_eth([0x33, 0x33, 0, 0, 0, 1], [3; 6], 0x86DD, &[0; 40])), "IPv6, multicast");
+        assert_eq!(frame_summary(&build_eth(BROADCAST_MAC, [3; 6], 0x88CC, &[0; 40])), "type 0x88cc, broadcast");
+        assert_eq!(frame_summary(&[1, 2, 3]), "short frame (3 bytes)");
+    }
 
     #[test]
     fn checksum_matches_the_rfc_example() {

@@ -14,6 +14,9 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 // ---- Registers (offsets in the memory-mapped register block) --------------------------------
 
 /// MAC address, 6 bytes (read only for us: we never change it).
@@ -47,6 +50,13 @@ pub const RX_DESC_LO: u64 = 0xE4;
 pub const RX_DESC_HI: u64 = 0xE8;
 /// Largest frame we may transmit, in 128-byte units (8 bits).
 pub const MAX_TX_PACKET: u64 = 0xEC;
+/// ERI ("extended register interface") data and address/command: the MAC's internal settings.
+pub const ERIDR: u64 = 0x70;
+pub const ERIAR: u64 = 0x74;
+/// Miscellaneous (32 bits); holds the receive gate on RTL8168G and newer.
+pub const MISC: u64 = 0xF0;
+/// MISC: while set, nothing received reaches memory. Firmware may leave it on.
+pub const RXDV_GATED_EN: u32 = 1 << 19;
 
 pub const CMD_RESET: u8 = 1 << 4;
 pub const CMD_RX_ENABLE: u8 = 1 << 3;
@@ -73,6 +83,8 @@ pub const RX128_INT_EN: u32 = 1 << 15;
 pub const TX_DMA_BURST: u32 = 7 << 8;
 /// Standard inter-frame gap.
 pub const TX_IFG: u32 = 3 << 24;
+/// Let the chip size its transmit FIFO itself; RTL8168E-VL and newer need it to send.
+pub const TXCFG_AUTO_FIFO: u32 = 1 << 7;
 
 /// The receive configuration: our address, broadcasts (DHCP, ARP) and multicast; and, on the
 /// newer chips Linux treats the same way, the fetch settings they need.
@@ -82,8 +94,56 @@ pub fn rx_config(xid: u16) -> u32 {
     accept | RX_DMA_BURST | fetch
 }
 
-pub fn tx_config() -> u32 {
-    TX_IFG | TX_DMA_BURST
+/// The transmit configuration (with the automatic FIFO on the chips that need it).
+pub fn tx_config(xid: u16) -> u32 {
+    TX_IFG | TX_DMA_BURST | if needs_auto_fifo(xid) { TXCFG_AUTO_FIFO } else { 0 }
+}
+
+/// RTL8168E-VL (0x2C8), RTL8168F (0x48x) and every RTL8168G or newer: what Linux's `r8169`
+/// calls "mac version 34 and later" (version 39, an RTL8106E, is not an 8168).
+pub fn needs_auto_fifo(xid: u16) -> bool {
+    let x = xid & 0x7CF;
+    x == 0x2C8 || (0x480..0x490).contains(&x) || is_8168g_or_newer(xid)
+}
+
+// ---- ERI: the MAC's internal registers -------------------------------------------------------
+
+pub const ERIAR_FLAG: u32 = 1 << 31;
+/// Byte-enable mask for all four bytes.
+pub const ERIAR_MASK_1111: u32 = 0xF << 12;
+
+/// ERIAR word that writes ERIDR's value to internal register `addr` (wait for [`ERIAR_FLAG`] to clear).
+pub fn eri_write_cmd(addr: u16) -> u32 {
+    ERIAR_FLAG | ERIAR_MASK_1111 | (addr as u32 & 0xFFC)
+}
+
+/// ERIAR word that reads internal register `addr` into ERIDR (wait for [`ERIAR_FLAG`] to be set).
+pub fn eri_read_cmd(addr: u16) -> u32 {
+    ERIAR_MASK_1111 | (addr as u32 & 0xFFC)
+}
+
+/// The FIFO thresholds Linux sets on RTL8168G/H: (internal register, value).
+pub const FIFO_8168G: [(u16, u32); 2] = [(0xC8, 0x08 << 16 | 0x02), (0xE8, 0x10 << 16 | 0x06)];
+/// Internal register whose bit 0 resets the packet filter (clear, then set).
+pub const ERI_PACKET_FILTER: u16 = 0xDC;
+
+// ---- Interrupt status (read even though interrupts are masked: the bits still latch) --------
+
+const INTR_BITS: [(u16, &str); 8] = [(1, "ROK"), (2, "RER"), (4, "TOK"), (8, "TER"), (0x10, "RDU"), (0x20, "LinkChg"), (0x40, "FOVW"), (0x80, "TDU")];
+
+/// Names of the set bits of the interrupt status register: ROK/TOK = a frame was received/sent,
+/// RER/TER = an error, RDU = out of receive buffers, TDU = transmit ring empty.
+pub fn intr_text(status: u16, out: &mut impl core::fmt::Write) {
+    let mut first = true;
+    for (bit, name) in INTR_BITS {
+        if status & bit != 0 {
+            let _ = write!(out, "{}{name}", if first { "" } else { " " });
+            first = false;
+        }
+    }
+    if first {
+        let _ = out.write_str("none");
+    }
 }
 
 // ---- Descriptors ---------------------------------------------------------------------------------
@@ -275,7 +335,10 @@ mod tests {
         let new = rx_config(0x541);
         assert_ne!(new & RX_MULTI_EN, 0);
         assert_ne!(new & RX128_INT_EN, 0);
-        assert_eq!(tx_config(), 0x0300_0700);
+        assert_eq!(tx_config(0x2C1), 0x0300_0700, "RTL8168E: no automatic FIFO");
+        assert_eq!(tx_config(0x541), 0x0300_0780, "RTL8168H: automatic FIFO on");
+        assert!(needs_auto_fifo(0x2C8) && needs_auto_fifo(0x481) && needs_auto_fifo(0x4C0));
+        assert!(!needs_auto_fifo(0x281) && !needs_auto_fifo(0x641));
     }
 
     #[test]
@@ -283,6 +346,20 @@ mod tests {
         assert_eq!(link(0x13), Link { up: true, mbps: 1000, full_duplex: true });
         assert_eq!(link(0x0B), Link { up: true, mbps: 100, full_duplex: true });
         assert_eq!(link(0x00), Link { up: false, mbps: 0, full_duplex: false });
+    }
+
+    #[test]
+    fn eri_and_status() {
+        assert_eq!(eri_write_cmd(0xC8), 0x8000_F0C8);
+        assert_eq!(eri_read_cmd(0xDC), 0x0000_F0DC);
+        assert_eq!(eri_write_cmd(0xC9) & 0xFFF, 0xC8, "addresses are 4-byte aligned");
+        assert_eq!(FIFO_8168G[0], (0xC8, 0x0008_0002));
+        let mut s = std::string::String::new();
+        intr_text(0x0085, &mut s);
+        assert_eq!(s, "ROK TOK TDU");
+        let mut none = std::string::String::new();
+        intr_text(0, &mut none);
+        assert_eq!(none, "none");
     }
 
     #[test]

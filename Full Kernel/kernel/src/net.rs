@@ -47,6 +47,14 @@ impl Nic {
         }
     }
 
+    /// What the card itself reports (Realtek only).
+    fn diagnostics(&mut self) -> Vec<String> {
+        match self {
+            Nic::Virtio(_) => Vec::new(),
+            Nic::Realtek(n) => n.diagnostics(),
+        }
+    }
+
     /// The physical link, for cards that know it.
     fn link_text(&self) -> Option<String> {
         match self {
@@ -69,6 +77,18 @@ struct Net {
     /// Events nobody has picked up yet (requests wait for theirs).
     events: Vec<Event>,
     name: String,
+    /// What the last few frames in and out were (for `ip`).
+    recent_in: Vec<String>,
+    recent_out: Vec<String>,
+}
+
+const RECENT: usize = 4;
+
+fn remember(list: &mut Vec<String>, frame: &[u8]) {
+    if list.len() == RECENT {
+        list.remove(0);
+    }
+    list.push(wire::frame_summary(frame));
 }
 
 static NET: KMutex<Option<Net>> = KMutex::new(None);
@@ -101,7 +121,14 @@ pub fn init(devices: &[PciDevice]) -> bool {
                 let mac = nic.mac();
                 let seed = (nova_x86::rdtsc() as u32) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]);
                 kprintln!("net: {kind} {} up, MAC {}", d.address(), wire::mac_text(mac));
-                *NET.lock() = Some(Net { nic, stack: Stack::new(mac, seed), events: Vec::new(), name: alloc::format!("{kind} {}", d.address()) });
+                *NET.lock() = Some(Net {
+                    nic,
+                    stack: Stack::new(mac, seed),
+                    events: Vec::new(),
+                    name: alloc::format!("{kind} {}", d.address()),
+                    recent_in: Vec::new(),
+                    recent_out: Vec::new(),
+                });
                 return true;
             }
             Err(e) => kprintln!("net: {} {:04x}:{:04x}: {e}", d.address(), d.vendor, d.device_id),
@@ -114,6 +141,7 @@ pub fn init(devices: &[PciDevice]) -> bool {
 fn transmit(net: &mut Net, frames: Vec<Vec<u8>>) {
     let n = frames.len();
     for f in frames {
+        remember(&mut net.recent_out, &f);
         if !net.nic.send(&f) {
             net.stack.stats.dropped += 1;
         }
@@ -167,6 +195,7 @@ pub fn start_service() {
                 if let Some(net) = g.as_mut() {
                     let now = now_ms();
                     while let Some(frame) = net.nic.recv() {
+                        remember(&mut net.recent_in, &frame);
                         let out = net.stack.handle_frame(&frame, now);
                         transmit(net, out);
                     }
@@ -185,8 +214,8 @@ pub fn start_service() {
 
 /// Lines for the System window and the `ip` command.
 pub fn describe() -> Vec<String> {
-    let g = NET.lock();
-    let Some(net) = g.as_ref() else { return alloc::vec![String::from("no usable network card (drivers: virtio-net, Realtek RTL8168/8111)")] };
+    let mut g = NET.lock();
+    let Some(net) = g.as_mut() else { return alloc::vec![String::from("no usable network card (drivers: virtio-net, Realtek RTL8168/8111)")] };
     let mut v = alloc::vec![alloc::format!("{}, MAC {}", net.name, wire::mac_text(net.stack.mac()))];
     if let Some(l) = net.nic.link_text() {
         v.push(l);
@@ -199,6 +228,12 @@ pub fn describe() -> Vec<String> {
     }
     let s = net.stack.stats;
     v.push(alloc::format!("{} frames in, {} out, {} dropped", s.frames_in, s.frames_out, s.dropped));
+    v.extend(net.nic.diagnostics());
+    for (label, list) in [("in ", &net.recent_in), ("out", &net.recent_out)] {
+        for f in list {
+            v.push(alloc::format!("{label}: {f}"));
+        }
+    }
     v
 }
 
