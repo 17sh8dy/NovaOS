@@ -8,6 +8,16 @@ detail; this page is the orientation + current state.
 Machine-specific details (the signing machine's address, drive letters, which PC) are NOT in git (public
 repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignored). Read it too.
 
+## 2026-12-10: TCP and a plain-HTTP client (QEMU only)
+
+* `crates/net/src/tcp.rs` (client connections: handshake, close, retransmission, windows, out-of-order data) and
+  `http.rs` (GET; Content-Length, chunked or until close; 1 MiB cap). New shell command: `http ADDRESS`, which prints
+  the status, size, SHA-256 and the first 20 lines. `boot_test.py --net` now fetches from a server it runs on the host.
+* **No `https`:** that needs TLS 1.3 (see "Vexa on Nova" in the roadmap). Not tried on the ASUS, where the Realtek
+  card still has to be confirmed working (last stick: commit 7d417e6, result not recorded).
+* QEMU's user network on this PC does not answer a connection to a closed port, so `http` times out there (15 s).
+* The user's plan for updates is GitHub Releases; **not to be built yet**.
+
 ## 2026-11-24 (later): first Realtek run on the ASUS, and the fix attempt
 
 * **First run (commit 31d24a1):** RTL8168H/8111H found (06:00.0, MAC f0:2f:74:..), **link up 1000 Mb/s full duplex**,
@@ -157,6 +167,6 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
 
 ## Next ideas
 
-Fix USB input on the ASUS (above); networking, then Vexa on Nova (roadmap); Notes selection + clipboard;
+Confirm Realtek on the ASUS; TLS 1.3 (for https), then Vexa on Nova (roadmap); Notes selection + clipboard;
 USB hubs; USB storage; MSI; window resize; signals/redirection; FADT-based reset
 (the safety net uses port 0xCF9, then the keyboard controller, then a triple fault; only QEMU-tested).

@@ -9,10 +9,12 @@
 //!   address is known (3 requests, then gives up).
 //! * **ICMP:** answers echo requests (so the PC can be pinged) and sends them ([`Stack::ping`]).
 //! * **DNS:** asks the DHCP-provided server for A records ([`Stack::resolve`]) with retries.
-//! * **UDP/TCP:** received UDP is handed to the clients above; TCP is the next step.
+//! * **UDP:** received UDP is handed to the clients above.
+//! * **TCP:** outgoing connections ([`Stack::tcp_connect`]), each a [`tcp::Conn`]; stray segments get a RST.
 
 use crate::dhcp::{self, Lease, Msg};
 use crate::dns::{self, Answer};
+use crate::tcp;
 use crate::wire::*;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -39,6 +41,7 @@ pub struct Stats {
 }
 
 const PING_ID: u16 = 0x4E56;
+const MAX_SOCKETS: usize = 8;
 const ARP_TTL_MS: u64 = 120_000;
 const ARP_RETRY_MS: u64 = 1_000;
 const ARP_TRIES: u8 = 3;
@@ -81,6 +84,17 @@ struct Query {
     tries: u8,
 }
 
+/// A TCP connection, as the kernel refers to it.
+pub type TcpId = u32;
+
+struct Socket {
+    id: TcpId,
+    local_port: u16,
+    ip: Ip,
+    port: u16,
+    conn: tcp::Conn,
+}
+
 pub struct Stack {
     mac: Mac,
     lease: Option<Lease>,
@@ -90,6 +104,8 @@ pub struct Stack {
     pings: Vec<(u16, u64)>,
     queries: Vec<Query>,
     events: Vec<Event>,
+    sockets: Vec<Socket>,
+    next_socket: TcpId,
     ip_id: u16,
     rng: u32,
     next_port: u16,
@@ -107,6 +123,8 @@ impl Stack {
             pings: Vec::new(),
             queries: Vec::new(),
             events: Vec::new(),
+            sockets: Vec::new(),
+            next_socket: 1,
             ip_id: 1,
             rng: seed | 1,
             next_port: 49152,
@@ -242,6 +260,103 @@ impl Stack {
         out
     }
 
+    // ---- TCP ----
+
+    fn send_segments(&mut self, dst: Ip, local_port: u16, port: u16, segments: Vec<tcp::Segment>, now: u64, out: &mut Vec<Vec<u8>>) {
+        let Some(src) = self.lease.as_ref().map(|l| l.ip) else { return };
+        for s in segments {
+            let packet = build_tcp(src, dst, local_port, port, &s);
+            self.send_ip(dst, PROTO_TCP, packet, now, out);
+        }
+    }
+
+    /// Runs `f` on connection `id` and sends what it produced.
+    fn with_socket<T>(&mut self, id: TcpId, now: u64, out: &mut Vec<Vec<u8>>, f: impl FnOnce(&mut tcp::Conn, &mut Vec<tcp::Segment>) -> T) -> Option<T> {
+        let s = self.sockets.iter_mut().find(|s| s.id == id)?;
+        let mut segments = Vec::new();
+        let result = f(&mut s.conn, &mut segments);
+        let (ip, local_port, port) = (s.ip, s.local_port, s.port);
+        self.send_segments(ip, local_port, port, segments, now, out);
+        Some(result)
+    }
+
+    /// Opens a connection to `ip:port`. `None` without an address, or with too many open.
+    pub fn tcp_connect(&mut self, ip: Ip, port: u16, now: u64, out: &mut Vec<Vec<u8>>) -> Option<TcpId> {
+        if self.lease.is_none() || self.sockets.len() >= MAX_SOCKETS {
+            return None;
+        }
+        let local_port = loop {
+            let p = 49152 + (self.random() % 16000) as u16;
+            if !self.sockets.iter().any(|s| s.local_port == p) {
+                break p;
+            }
+        };
+        let (conn, syn) = tcp::Conn::connect(self.random(), now);
+        let id = self.next_socket;
+        self.next_socket = self.next_socket.wrapping_add(1);
+        self.sockets.push(Socket { id, local_port, ip, port, conn });
+        self.send_segments(ip, local_port, port, alloc::vec![syn], now, out);
+        Some(id)
+    }
+
+    /// The connection's state, to wait on.
+    pub fn tcp(&self, id: TcpId) -> Option<&tcp::Conn> {
+        self.sockets.iter().find(|s| s.id == id).map(|s| &s.conn)
+    }
+
+    /// Queues data; returns how many bytes were taken.
+    pub fn tcp_send(&mut self, id: TcpId, data: &[u8], now: u64, out: &mut Vec<Vec<u8>>) -> usize {
+        self.with_socket(id, now, out, |c, segments| c.send(data, now, segments)).unwrap_or(0)
+    }
+
+    /// Everything received so far.
+    pub fn tcp_recv(&mut self, id: TcpId, now: u64, out: &mut Vec<Vec<u8>>) -> Vec<u8> {
+        self.with_socket(id, now, out, |c, segments| c.take(segments)).unwrap_or_default()
+    }
+
+    /// Finishes with a connection and forgets it: a FIN if it can still be sent
+    /// cleanly, a RST if the peer is still talking.
+    pub fn tcp_release(&mut self, id: TcpId, now: u64, out: &mut Vec<Vec<u8>>) {
+        self.with_socket(id, now, out, |c, segments| {
+            if c.state() == tcp::State::CloseWait {
+                c.close(now, segments);
+            } else {
+                c.abort(segments);
+            }
+        });
+        // A connection waiting for the last ACK is kept until it gets it (or times out).
+        if let Some(i) = self.sockets.iter().position(|s| s.id == id && s.conn.state() != tcp::State::LastAck) {
+            self.sockets.remove(i);
+        }
+    }
+
+    fn on_tcp(&mut self, ip: &Ipv4<'_>, now: u64, out: &mut Vec<Vec<u8>>) {
+        // Only unicast to our own address.
+        if self.lease.as_ref().is_none_or(|l| l.ip != ip.dst) {
+            return;
+        }
+        let Some(t) = parse_tcp(ip.src, ip.dst, ip.payload) else {
+            self.stats.dropped += 1;
+            return;
+        };
+        match self.sockets.iter().find(|s| s.local_port == t.dst_port && s.port == t.src_port && s.ip == ip.src).map(|s| s.id) {
+            Some(id) => {
+                self.with_socket(id, now, out, |c, segments| c.on_segment(t.seq, t.ack, t.flags, t.window, t.mss, t.payload, now, segments));
+            }
+            None if t.flags & tcp::RST == 0 => {
+                // Nothing is listening here: say so.
+                let (seq, ack, flags) = if t.flags & tcp::ACK != 0 {
+                    (t.ack, 0, tcp::RST)
+                } else {
+                    let len = t.payload.len() as u32 + (t.flags & tcp::SYN != 0) as u32 + (t.flags & tcp::FIN != 0) as u32;
+                    (0, t.seq.wrapping_add(len), tcp::RST | tcp::ACK)
+                };
+                self.send_segments(ip.src, t.dst_port, t.src_port, alloc::vec![tcp::Segment { seq, ack, flags, window: 0, mss: None, payload: Vec::new() }], now, out);
+            }
+            None => {}
+        }
+    }
+
     // ---- Receiving ----
 
     /// One received frame. Returns the frames to send in answer.
@@ -314,6 +429,7 @@ impl Stack {
         match ip.proto {
             PROTO_ICMP => self.on_icmp(&ip, now, out),
             PROTO_UDP => self.on_udp(&ip, now, out),
+            PROTO_TCP => self.on_tcp(&ip, now, out),
             _ => {}
         }
     }
@@ -444,6 +560,12 @@ impl Stack {
                 self.send_udp(server, port, dns::PORT, &packet, now, &mut out);
                 i += 1;
             }
+        }
+
+        // TCP retransmissions and timeouts.
+        for i in 0..self.sockets.len() {
+            let id = self.sockets[i].id;
+            self.with_socket(id, now, &mut out, |c, segments| c.poll(now, segments));
         }
 
         self.pings.retain(|p| now.saturating_sub(p.1) < 10_000);
@@ -674,5 +796,20 @@ mod tests {
         let who = build_eth(BROADCAST_MAC, B_MAC, ETH_ARP, &build_arp(&Arp { op: 1, sha: B_MAC, spa: [10, 0, 2, 16], tha: [0; 6], tpa: [10, 0, 2, 77] }));
         assert!(a.handle_frame(&who, 0).is_empty());
         let _ = &mut b;
+    }
+
+    #[test]
+    fn tcp_to_a_closed_port_is_refused_through_the_stacks() {
+        let (mut a, mut b) = (Stack::new(A_MAC, 1), Stack::new(B_MAC, 2));
+        a.configure(lease([10, 0, 2, 15]));
+        b.configure(lease([10, 0, 2, 16]));
+        let mut first = Vec::new();
+        let id = a.tcp_connect([10, 0, 2, 16], 80, 0, &mut first).unwrap();
+        // ARP request, reply, SYN, RST.
+        assert_eq!(wire(&mut a, &mut b, first, 1), 4);
+        let c = a.tcp(id).unwrap();
+        assert_eq!((c.state(), c.error()), (tcp::State::Closed, Some("connection refused")));
+        a.tcp_release(id, 2, &mut Vec::new());
+        assert!(a.tcp(id).is_none());
     }
 }

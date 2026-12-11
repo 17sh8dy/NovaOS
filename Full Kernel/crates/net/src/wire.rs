@@ -1,4 +1,4 @@
-//! Packet formats: Ethernet II, ARP, IPv4, ICMP echo and UDP, with the
+//! Packet formats: Ethernet II, ARP, IPv4, ICMP echo, UDP and TCP, with the
 //! Internet checksum. Parsers are bounds-checked and return `None` for
 //! anything malformed (wrong length, bad checksum, fragments); builders return
 //! ready-to-send bytes.
@@ -216,6 +216,79 @@ pub fn build_icmp_echo(kind: u8, id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
     d
 }
 
+// ---- TCP --------------------------------------------------------------------------------------
+
+pub struct Tcp<'a> {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u16,
+    /// The maximum segment size option, if there is one.
+    pub mss: Option<u16>,
+    pub payload: &'a [u8],
+}
+
+/// Parses a TCP segment carried from `src` to `dst` (the checksum is required).
+pub fn parse_tcp(src: Ip, dst: Ip, d: &[u8]) -> Option<Tcp<'_>> {
+    if d.len() < 20 {
+        return None;
+    }
+    let header = (d[12] >> 4) as usize * 4;
+    if header < 20 || header > d.len() || checksum(&[&pseudo(src, dst, PROTO_TCP, d.len()), d]) != 0 {
+        return None;
+    }
+    let mut options = &d[20..header];
+    let mut mss = None;
+    while let Some(&kind) = options.first() {
+        match kind {
+            0 => break,
+            1 => options = &options[1..],
+            _ => {
+                let len = *options.get(1)? as usize;
+                if len < 2 || len > options.len() {
+                    return None;
+                }
+                if kind == 2 && len == 4 {
+                    mss = Some(be16(options, 2));
+                }
+                options = &options[len..];
+            }
+        }
+    }
+    Some(Tcp {
+        src_port: be16(d, 0),
+        dst_port: be16(d, 2),
+        seq: u32::from_be_bytes(d[4..8].try_into().ok()?),
+        ack: u32::from_be_bytes(d[8..12].try_into().ok()?),
+        flags: d[13] & 0x3F,
+        window: be16(d, 14),
+        mss,
+        payload: &d[header..],
+    })
+}
+
+pub fn build_tcp(src: Ip, dst: Ip, src_port: u16, dst_port: u16, s: &crate::tcp::Segment) -> Vec<u8> {
+    let header = if s.mss.is_some() { 24 } else { 20 };
+    let mut d = Vec::with_capacity(header + s.payload.len());
+    d.extend_from_slice(&src_port.to_be_bytes());
+    d.extend_from_slice(&dst_port.to_be_bytes());
+    d.extend_from_slice(&s.seq.to_be_bytes());
+    d.extend_from_slice(&s.ack.to_be_bytes());
+    d.extend_from_slice(&[(header as u8 / 4) << 4, s.flags]);
+    d.extend_from_slice(&s.window.to_be_bytes());
+    d.extend_from_slice(&[0, 0, 0, 0]); // checksum, urgent pointer
+    if let Some(mss) = s.mss {
+        d.extend_from_slice(&[2, 4]);
+        d.extend_from_slice(&mss.to_be_bytes());
+    }
+    d.extend_from_slice(&s.payload);
+    let c = checksum(&[&pseudo(src, dst, PROTO_TCP, d.len()), &d]);
+    d[16..18].copy_from_slice(&c.to_be_bytes());
+    d
+}
+
 // ---- UDP --------------------------------------------------------------------------------------
 
 pub struct Udp<'a> {
@@ -300,7 +373,13 @@ pub fn frame_summary(frame: &[u8]) -> alloc::string::String {
                     };
                     format!("ICMP {} > {} {kind}", ip_text(ip.src), ip_text(ip.dst))
                 }
-                PROTO_TCP => format!("TCP {} > {}", ip_text(ip.src), ip_text(ip.dst)),
+                PROTO_TCP => match parse_tcp(ip.src, ip.dst, ip.payload) {
+                    Some(t) => {
+                        let flags: alloc::string::String = [(0x02, 'S'), (0x10, 'A'), (0x08, 'P'), (0x01, 'F'), (0x04, 'R')].iter().filter(|f| t.flags & f.0 != 0).map(|f| f.1).collect();
+                        format!("TCP {}:{} > {}:{} {flags} {} bytes", ip_text(ip.src), t.src_port, ip_text(ip.dst), t.dst_port, t.payload.len())
+                    }
+                    None => format!("TCP {} > {} (bad checksum)", ip_text(ip.src), ip_text(ip.dst)),
+                },
                 p => format!("IPv4 proto {p} {} > {}", ip_text(ip.src), ip_text(ip.dst)),
             }
         }

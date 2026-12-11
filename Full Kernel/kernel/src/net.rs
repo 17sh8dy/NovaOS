@@ -1,6 +1,6 @@
 //! Networking in the kernel: finds the network card, runs the stack
 //! (`crates/net`) on a thread, and implements the shell commands `ip`,
-//! `ping`, `dns` and `dhcp`.
+//! `ping`, `dns`, `dhcp` and `http`.
 //!
 //! Cards: virtio-net (QEMU, most hypervisors) and the Realtek RTL8168/8111
 //! family (most desktop boards, the ASUS PC's RTL8111H). Each driver offers
@@ -16,7 +16,9 @@ use crate::{interrupts, kprintln, sched};
 use alloc::string::String;
 use alloc::vec::Vec;
 use nova_net::dhcp::Lease;
-use nova_net::stack::{Event, Stack};
+use nova_net::http::{self, Response};
+use nova_net::stack::{Event, Stack, TcpId};
+use nova_net::tcp::State;
 use nova_net::wire::{self, Ip};
 
 /// The card the stack uses.
@@ -332,6 +334,7 @@ pub fn command(cmd: &str, args: &str, out: &mut dyn FnMut(&str, bool)) {
             }
         }
         "ping" => ping(args, out),
+        "http" => http_command(args, out),
         _ => out("unknown network command", true),
     }
 }
@@ -387,4 +390,114 @@ fn ping(args: &str, out: &mut dyn FnMut(&str, bool)) {
     }
     let avg = if got > 0 { total_ms / got as u64 } else { 0 };
     out(&alloc::format!("{got} of 4 replies{}", if got > 0 { alloc::format!(", average {avg} ms") } else { String::new() }), got == 0);
+}
+
+/// How long a server may stay silent, and how long a whole transfer may take.
+const HTTP_IDLE_MS: u64 = 15_000;
+const HTTP_TOTAL_MS: u64 = 60_000;
+/// How much of a text answer is printed.
+const HTTP_LINES: usize = 20;
+
+/// Runs one request over an open connection `id` and reads the answer.
+fn exchange(id: TcpId, request: &[u8]) -> Result<Response, String> {
+    let start = now_ms();
+    let (mut sent, mut last_data) = (0, start);
+    let mut got: Vec<u8> = Vec::new();
+    let mut parsed_len = 0;
+    loop {
+        let step = with_net(|net, now| {
+            let mut frames = Vec::new();
+            if sent < request.len() {
+                sent += net.stack.tcp_send(id, &request[sent..], now, &mut frames);
+            }
+            let data = net.stack.tcp_recv(id, now, &mut frames);
+            transmit(net, frames);
+            let c = net.stack.tcp(id)?;
+            Some((data, c.state(), c.peer_closed(), c.error()))
+        });
+        let Some(Some((data, state, peer_closed, error))) = step else { return Err(String::from("the connection was lost")) };
+        let now = now_ms();
+        if !data.is_empty() {
+            last_data = now;
+            got.extend_from_slice(&data);
+        }
+        if let Some(why) = error {
+            return Err(String::from(why));
+        }
+        let closed = peer_closed || state == State::Closed;
+        if got.len() != parsed_len || closed {
+            parsed_len = got.len();
+            if let Some(r) = http::parse_response(&got, closed)? {
+                return Ok(r);
+            }
+        }
+        // Headers and chunk framing on top of the largest body.
+        if got.len() > 2 * http::MAX_BODY {
+            return Err(String::from("the answer is too large"));
+        }
+        if now - last_data > HTTP_IDLE_MS || now - start > HTTP_TOTAL_MS {
+            return Err(String::from("timed out waiting for the answer"));
+        }
+        sched::sleep_ms(10);
+    }
+}
+
+/// Fetches one `http://` address.
+fn fetch(url: &http::Url) -> Result<Response, String> {
+    let ip = resolve(&url.host)?;
+    let id = with_net(|net, now| {
+        let mut frames = Vec::new();
+        let id = net.stack.tcp_connect(ip, url.port, now, &mut frames);
+        transmit(net, frames);
+        id
+    })
+    .flatten()
+    .ok_or_else(|| String::from("cannot connect (no address yet?)"))?;
+    // The stack gives up on its own if nobody answers.
+    let result = exchange(id, &http::build_get(url));
+    with_net(|net, now| {
+        let mut frames = Vec::new();
+        net.stack.tcp_release(id, now, &mut frames);
+        transmit(net, frames);
+    });
+    result
+}
+
+/// Text from a server, with anything that is not printable ASCII made harmless.
+fn clean(text: &str) -> String {
+    text.chars().take(200).map(|c| if c == '\t' { ' ' } else if (' '..='~').contains(&c) { c } else { '.' }).collect()
+}
+
+fn http_command(args: &str, out: &mut dyn FnMut(&str, bool)) {
+    let Some(address) = args.split_whitespace().next() else {
+        out("usage: http ADDRESS (for example http example.com)", true);
+        return;
+    };
+    let response = match http::parse_url(address).map_err(String::from).and_then(|u| fetch(&u)) {
+        Ok(r) => r,
+        Err(e) => {
+            out(&alloc::format!("http: {e}"), true);
+            return;
+        }
+    };
+    out(&alloc::format!("HTTP {} {}", response.status, clean(&response.reason)), response.status >= 400);
+    for name in ["content-type", "location", "server"] {
+        if let Some(v) = response.header(name) {
+            out(&alloc::format!("{name}: {}", clean(v)), false);
+        }
+    }
+    let hash: String = nova_auth::sha256(&response.body).iter().map(|b| alloc::format!("{b:02x}")).collect();
+    out(&alloc::format!("{} bytes, sha256 {hash}", response.body.len()), false);
+    match core::str::from_utf8(&response.body) {
+        Ok(text) => {
+            for line in text.lines().take(HTTP_LINES) {
+                out(&clean(line), false);
+            }
+            let more = text.lines().count().saturating_sub(HTTP_LINES);
+            if more > 0 {
+                out(&alloc::format!("({more} more lines)"), false);
+            }
+        }
+        Err(_) => out("(not text, so not shown)", false),
+    }
 }

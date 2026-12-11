@@ -7,12 +7,15 @@ printing its ready marker. Also saves a screenshot of the framebuffer to
 build/boot_test.png and the full serial log to build/serial.log.
 """
 
+import hashlib
+import http.server
 import json
 import re
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -609,7 +612,9 @@ def login_test(qmp, serial, password) -> str | None:
 def net_test(qmp, serial) -> str | None:
     """Networking through QEMU's user-mode network and a virtio-net card: DHCP gives
     10.0.2.15, the shell's `ip`, `ping` (the gateway answers four times), `dns`
-    (any clean answer: the host may be offline) and `dhcp` (asking again)."""
+    (any clean answer: the host may be offline), `dhcp` (asking again) and `http`
+    (TCP, against a web server this test runs on the host, which the guest
+    reaches at 10.0.2.2)."""
 
     def wait_for(pattern, seconds=20):
         end = time.time() + seconds
@@ -644,6 +649,61 @@ def net_test(qmp, serial) -> str | None:
     type_text(qmp, "dns example.com\n")
     m = wait_for(r"con: (example\.com is \d+\.\d+\.\d+\.\d+|cannot resolve example\.com: [^\n]+)", 20)
     print("Net: dns example.com ->", m.group(1) if m else "(no answer)")
+    return http_test(qmp, wait_for)
+
+
+def http_test(qmp, wait_for) -> str | None:
+    """Fetches from a local server: a short page, 300 KB (many windows of data, checked
+    by its SHA-256), a chunked answer, a 404, a refused port and an https address."""
+    big = "".join(f"line {i:06d} of the big file\n" for i in range(11000)).encode()
+    pages = {"/hello": b"hello from the host\n", "/big": big}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.close_connection = True
+            if self.path == "/chunked":
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"8\r\nchunked \r\n5\r\nworks\r\n0\r\n\r\n")
+                return
+            body = pages.get(self.path, b"nothing here\n")
+            self.send_response(200 if self.path in pages else 404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        closed_port = unused.getsockname()[1]
+    base = f"10.0.2.2:{server.server_address[1]}"
+    digest = hashlib.sha256(big).hexdigest()
+    steps = [
+        (f"http {base}/hello\n", r"con: hello from the host", "the short page did not arrive"),
+        (f"http http://{base}/big\n", rf"con: {len(big)} bytes, sha256 {digest}", "the large file did not arrive intact"),
+        (f"http {base}/chunked\n", r"con: chunked works", "the chunked answer was not decoded"),
+        (f"http {base}/missing\n", r"con: HTTP 404", "a missing page should say 404"),
+        (f"http 10.0.2.2:{closed_port}\n", r"con: http: (connection refused|connection reset|timed out)", "a closed port should fail cleanly"),
+        ("http https://example.com\n", r"con: http: https needs TLS", "https should be refused with a reason"),
+    ]
+    try:
+        for keys, expect, why in steps:
+            started = time.time()
+            type_text(qmp, keys)
+            if not wait_for(expect, 45):
+                return f"after {keys.strip()!r}: {why}"
+            if "/big" in keys:
+                print(f"Net: {len(big)} bytes over TCP in {time.time() - started:.1f} s (typing included)")
+    finally:
+        server.shutdown()
     return None
 
 
@@ -1350,7 +1410,7 @@ def main() -> int:
                 ok = False
                 reason = "net test: " + problem
             else:
-                print("Net: virtio-net up, DHCP lease 10.0.2.15, ip/ping/dns/dhcp commands all worked")
+                print("Net: virtio-net up, DHCP lease 10.0.2.15, ip/ping/dns/dhcp/http commands all worked")
 
         if ok and opts.apps and not opts.expect:
             problem = apps_test(qmp, serial)
