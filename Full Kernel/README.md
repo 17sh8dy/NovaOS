@@ -69,7 +69,7 @@ shell lists what is attached. Not yet: USB hubs, USB sticks, and non-boot-protoc
 **Stage 10a: the Nova desktop — done.** Nova boots into its own desktop: a wallpaper, windows you can
 drag, focus, minimise and close, and a taskbar with the **Nova** launcher, a button per window and a clock.
 Three apps: **Terminal** (the shell, unchanged), **Files** (browse the disk with the mouse or the arrow
-keys, preview text files) and **System** (CPUs, memory, disks, USB devices, uptime). Typing goes to
+keys, preview text files) and **System** (CPUs, memory, disks, USB devices, network, uptime). Typing goes to
 whichever window has focus.
 
 **Stage 10b: the shell is a user program — done.** The Terminal runs `nsh`, an ordinary Nova program,
@@ -87,14 +87,25 @@ screen; Lock from the launcher, Ctrl+Alt+L or `lock`. Only a salted PBKDF2-SHA-2
 (lock after idle, time zone, wallpaper, password). Every window can be maximised and resized, the Terminal
 included. Nova keeps its own files in **`/system`** (settings, password, boot log) and yours in `/documents`.
 
-**Networking (first part) and desktop icons — done in QEMU.** Nova has its own network stack (Ethernet, ARP, IPv4,
-ICMP, UDP, a DHCP client and a DNS client) and a virtio-net driver: in QEMU `ip`, `ping` and `dns` work
-(`.\tools\run.ps1 -Net`). The desktop has app icons you can select with a rubber band and open with a double-click.
-A driver for the Realtek RTL8168/8111 (the ASUS PC's card) is written but not yet tried on the real PC (QEMU
-cannot emulate it). Not yet: TCP/HTTP.
+**Networking — done, including on a real PC.** Nova has its own network stack (Ethernet, ARP, IPv4, ICMP, UDP,
+a DHCP client, a DNS client and **TCP**), a plain-HTTP client and **HTTPS with TLS 1.3**, all written from scratch
+(the cryptography and the certificate checking too). Drivers: virtio-net for QEMU
+(`.\tools\run.ps1 -Net`; `ip`, `ping`, `dns`, `http ADDRESS` work there) and the **Realtek RTL8168/8111**, which
+works on the ASUS PC over Ethernet. In the Terminal, `selftest` checks the network end to end (link, DHCP, DNS,
+ping, an HTTPS fetch) and `nicreset` restarts the Realtek card. Not yet: Wi-Fi, IPv6.
 
-Next stages (the Realtek driver, TCP, then the Vexa browser on Nova) are in
-[docs/ROADMAP.md](docs/ROADMAP.md).
+**Desktop polish — done.** Rounded windows with soft shadows and gradient title bars, app icons with a rounded
+selection highlight (select with a rubber band, open with a double-click), and smooth anti-aliased text
+(DejaVu Sans Mono, rendered to bitmaps by `tools/make_font.py`; licence in `crates/gfx/NOTICE-FONT.txt`). The
+boot log and the crash screen keep the plain 5x7 font so they work even if the desktop does not. Settings has a
+**12-hour / 24-hour clock** choice (taskbar and lock screen). The Terminal **scrolls back** (mouse wheel, or
+Shift+PageUp / Shift+PageDown).
+
+**USB, a little tougher.** A USB device that fails to answer while it is being set up is retried (with a forced
+port reset) before Nova gives up on it, which rescued several ports on the ASUS. Still open: some ports on the
+second controller.
+
+Next stages (more of the desktop, then the Vexa browser on Nova) are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Layout
 
@@ -113,10 +124,10 @@ Next stages (the Realtek driver, TCP, then the Vexa browser on Nova) are in
 | `crates/fs` | NovaFS (on-disk file system) + fsck, RAM file system, VFS |
 | `crates/nvme` | NVMe commands, queue bookkeeping, IDENTIFY parsing |
 | `crates/usb` | xHCI rings/TRBs/contexts, USB descriptors, HID boot keyboard + mouse reports |
-| `crates/gfx` | Off-screen canvases, rectangles, the 5x7 font |
+| `crates/gfx` | Off-screen canvases, rectangles, rounded shapes and shadows, the 5x7 font and the smooth font |
 | `crates/desktop` | Window manager + compositor (windows, focus, drag, resize, maximise, taskbar, launcher, damage), lock screen, apps: Files, System, Calculator, Notes, Settings |
 | `crates/auth` | SHA-256, HMAC, PBKDF2 and the stored password record |
-| `crates/net` | The network stack as pure logic: Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS |
+| `crates/net` | The network stack as pure logic: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, HTTP, TLS 1.3 |
 | `crates/realtek` | Realtek RTL8168/8111 registers, descriptors, chip ids, PHY access |
 | `crates/safety` | The safety net's timing rules (crash countdown, boot/desktop watchdogs) |
 | `crates/kbd` | Keyboard scancode decoding, US layout, modifiers |
@@ -172,9 +183,8 @@ stick also carries shim and a MOK-signed NovaBoot, built by `tools/secureboot/ma
 booted to its desktop on the ASUS PC this way, with USB keyboard and mouse working. What a
 real PC needs that QEMU tests:
 an NVMe SSD (done), USB keyboard/mouse with no PS/2 port (done, tested in QEMU
-with the PS/2 controller switched off). Not yet: keyboards behind a USB hub
-(many desktop front panels and docks), Wi-Fi/Ethernet, the GPU beyond the
-firmware framebuffer. Nova only *reads* a disk at boot (looking for a NovaFS);
+with the PS/2 controller switched off), wired Ethernet (done for the Realtek RTL8168/8111). Not yet: keyboards
+behind a USB hub (many desktop front panels and docks), Wi-Fi, the GPU beyond the firmware framebuffer. Nova only *reads* a disk at boot (looking for a NovaFS);
 it writes to a disk only after `format N erase`.
 
 ## Rules
