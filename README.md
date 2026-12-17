@@ -1,7 +1,12 @@
 # NovaOS
 
 A desktop environment that runs **as an application** on Windows (Linux later): its own desktop,
-taskbar, window manager and apps. It is not a kernel and does not replace the host OS.
+taskbar, window manager and apps. This app is not a kernel and does not replace the host OS.
+
+**Looking for the real operating system?** The [`Full Kernel/`](Full%20Kernel/) folder (branch `full-kernel`) is a
+separate project that *is* one: Nova OS with its own UEFI bootloader, a Rust kernel with no third-party crates,
+its own network stack with HTTPS, USB, NVMe/SATA storage and a desktop, running on a real PC. It shares no code
+with this app. See [Full Kernel/README.md](Full%20Kernel/README.md).
 
 **Stack:** Tauri 2 · Rust · React 19 · TypeScript · Vite · Tailwind 4 · Zustand · Motion · SQLite
 
