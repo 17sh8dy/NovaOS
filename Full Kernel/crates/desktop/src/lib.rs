@@ -85,13 +85,15 @@ pub struct Metrics {
     pub title_h: i32,
     pub taskbar_h: i32,
     pub pointer_scale: i32,
+    /// Corner radius of windows and the menu.
+    pub radius: i32,
 }
 
 impl Metrics {
     pub fn for_screen(h: usize) -> Self {
         let u = (h as i32 / 800).max(1);
         let text = 2 * u;
-        Self { u, text, border: u, title_h: text_height(text) + 10 * u, taskbar_h: text_height(text) + 18 * u, pointer_scale: (h as i32 / 700).clamp(1, 3) }
+        Self { u, text, border: u, title_h: text_height(text) + 10 * u, taskbar_h: text_height(text) + 18 * u, pointer_scale: (h as i32 / 700).clamp(1, 3), radius: 8 * u }
     }
 }
 
@@ -228,6 +230,10 @@ pub struct Desktop {
 }
 
 /// Clicks this close in time and space on the same target are a double-click.
+/// How far a shadow reaches, how far it is cast down (in UI units) and how dark it is at the edge (0..=255).
+const SHADOW_SPREAD: i32 = 14;
+const SHADOW_DROP: i32 = 4;
+const SHADOW_STRENGTH: u32 = 150;
 const DOUBLE_CLICK_MS: u64 = 450;
 const DOUBLE_CLICK_PX: i32 = 6;
 /// A press moves this far before a marquee counts as dragged.
@@ -433,9 +439,16 @@ impl Desktop {
         Rect::new(self.pointer.0, self.pointer.1, 11 * s, 17 * s)
     }
 
+    /// The area a soft shadow can reach around `r` (it is cast a little downwards).
     fn shadow(&self, r: Rect) -> Rect {
-        let o = 6 * self.m.u;
-        Rect::new(r.x + o, r.y + o, r.w, r.h)
+        let (spread, drop) = (SHADOW_SPREAD * self.m.u, SHADOW_DROP * self.m.u);
+        Rect::new(r.x - spread, r.y - spread + drop, r.w + 2 * spread, r.h + 2 * spread)
+    }
+
+    /// Draws the soft shadow of the rounded rectangle `r` (what goes under a window or the menu).
+    fn cast_shadow(&self, back: &mut Canvas, r: Rect, radius: i32, clip: Rect) {
+        let u = self.m.u;
+        back.shadow(r.offset(0, SHADOW_DROP * u), radius, SHADOW_SPREAD * u, SHADOW_STRENGTH, clip);
     }
 
     // ---- Desktop icons and the marquee ----
@@ -453,7 +466,7 @@ impl Desktop {
 
     /// Width and height of one icon cell.
     fn icon_cell(&self) -> (i32, i32) {
-        (140 * self.m.u, 72 * self.m.u)
+        (150 * self.m.u, 84 * self.m.u)
     }
 
     /// Where icon number `i` is (the whole cell: badge and label).
@@ -1232,19 +1245,22 @@ impl Desktop {
             }
             let hover = self.hover == Hit::Icon(icon.id);
             if icon.selected {
-                Self::tint(back, cell, clip, ACCENT, 46);
-                back.outline(cell, mix(ACCENT, INK, 60), clip);
+                back.tint_round(cell, 8 * u, ACCENT, 46, clip);
+                // The outline follows the rounded shape: a slightly larger tint ring, then the tinted inside.
+                back.tint_round(cell.inset(u), 7 * u, ACCENT, 28, clip);
             } else if hover {
-                Self::tint(back, cell, clip, INK, 22);
+                back.tint_round(cell, 8 * u, INK, 22, clip);
             }
             // The badge: a coloured square with the app's initial.
             let side = 40 * u;
             let badge = Rect::new(cell.x + (cell.w - side) / 2, cell.y + 5 * u, side, side);
             let color = BADGES[icon.id as usize % BADGES.len()];
-            back.fill_clipped(badge, mix(color, 0, 90), clip);
-            back.fill_clipped(badge.inset(2 * u), color, clip);
+            back.fill_round(badge, 10 * u, mix(color, 0, 90), clip);
+            back.fill_round(badge.inset(2 * u), 8 * u, color, clip);
+            // A soft highlight along the top edge of the badge.
+            back.fill_round(Rect::new(badge.x + 6 * u, badge.y + 3 * u, badge.w - 12 * u, 2 * u), u, mix(color, INK, 70), clip);
             let initial: String = icon.label.chars().take(1).collect();
-            let big = 4 * u;
+            let big = if nova_gfx::smooth() { 3 * u } else { 4 * u };
             back.text(badge.x + (badge.w - text_width(&initial, big)) / 2, badge.y + (badge.h - text_height(big)) / 2 + u, big, INK, &initial, clip.intersect(&badge));
             // The label, with a dark edge so it reads on any wallpaper.
             let label = nova_gfx::fit(&icon.label, ts, cell.w - 6 * u);
@@ -1258,14 +1274,20 @@ impl Desktop {
     fn draw_window(&self, back: &mut Canvas, w: &Window, clip: Rect) {
         let u = self.m.u;
         let focused = self.focus == Some(w.id);
-        // Soft shadow: the parts of the offset rectangle not under the window.
-        let s = self.shadow(w.rect);
-        Self::darken(back, Rect::new(w.rect.right(), s.y, s.right() - w.rect.right(), s.h), clip, 110);
-        Self::darken(back, Rect::new(s.x, w.rect.bottom(), w.rect.right() - s.x, s.bottom() - w.rect.bottom()), clip, 110);
+        // A maximised window fills the screen square; the others have round corners and a soft shadow.
+        let radius = if w.restore.is_some() { 0 } else { self.m.radius };
+        if radius > 0 {
+            self.cast_shadow(back, w.rect, radius, clip);
+        }
+        let corners = back.save_corners(w.rect, radius);
 
         back.fill_clipped(w.rect, if focused { BORDER_FOCUS } else { BORDER }, clip);
         let t = self.title_rect(w);
-        back.fill_clipped(t, if focused { TITLE_FOCUS } else { TITLE }, clip);
+        // The title bar fades from a lighter top to its base colour.
+        let (top, bottom) = if focused { (mix(TITLE_FOCUS, INK, 22), TITLE_FOCUS) } else { (mix(TITLE, INK, 10), TITLE) };
+        for row in 0..t.h {
+            back.fill_clipped(Rect::new(t.x, t.y + row, t.w, 1), mix(top, bottom, (row * 255 / t.h.max(1)) as u32), clip);
+        }
         if focused {
             back.fill_clipped(Rect::new(t.x, t.bottom() - u, t.w, u), mix(TITLE_FOCUS, ACCENT, 90), clip);
         }
@@ -1285,15 +1307,20 @@ impl Desktop {
                 (true, _) => (mix(base, INK, 50), INK),
                 _ => (mix(base, INK, 18), color),
             };
-            back.fill_clipped(r, bg, clip);
-            let gx = r.x + (r.w - text_width(glyph, ts)) / 2;
-            let gy = r.y + (r.h - nova_gfx::font::HEIGHT as i32 * ts) / 2 - if glyph == "_" { 2 * u } else { 0 };
-            back.text(gx, gy, ts, color, glyph, clip.intersect(&r));
+            back.fill_round(r, 4 * u, bg, clip);
+            if glyph == "_" {
+                // Minimise: a bar in the lower middle of the button.
+                back.fill_round(Rect::new(r.x + r.w / 4, r.y + r.h * 2 / 3, r.w / 2, 2 * u), u, color, clip.intersect(&r));
+            } else {
+                let gx = r.x + (r.w - text_width(glyph, ts)) / 2;
+                let gy = r.y + (r.h - text_height(ts)) / 2;
+                back.text(gx, gy, ts, color, glyph, clip.intersect(&r));
+            }
         }
 
         if let Some(r) = self.maximize_rect(w) {
             let lit = self.hover == Hit::Maximize(w.id);
-            back.fill_clipped(r, mix(base, INK, if lit { 50 } else { 18 }), clip);
+            back.fill_round(r, 4 * u, mix(base, INK, if lit { 50 } else { 18 }), clip);
             let ink = if lit || focused { INK } else { DIM };
             let s = r.inset(r.w / 4);
             if w.restore.is_some() {
@@ -1328,6 +1355,7 @@ impl Desktop {
                 }
             }
         }
+        back.round_corners(w.rect, &corners);
     }
 
     fn draw_taskbar(&self, back: &mut Canvas, clip: Rect) {
@@ -1339,7 +1367,7 @@ impl Desktop {
 
         let l = self.launcher();
         let launcher_bg = if self.menu_open { BUTTON_ACTIVE } else if self.hover == Hit::Launcher { BUTTON_HOVER } else { BUTTON };
-        back.fill_clipped(l, launcher_bg, clip);
+        back.fill_round(l, 6 * u, launcher_bg, clip);
         let star_r = l.h / 2 - 4 * u;
         let sc = (l.x + 8 * u + star_r, l.y + l.h / 2);
         let mut star = Canvas::new((2 * star_r + 1) as usize, (2 * star_r + 1) as usize, launcher_bg);
@@ -1358,9 +1386,9 @@ impl Desktop {
             } else {
                 BUTTON
             };
-            back.fill_clipped(r, bg, clip);
+            back.fill_round(r, 6 * u, bg, clip);
             if focused {
-                back.fill_clipped(Rect::new(r.x, r.bottom() - 2 * u, r.w, 2 * u), ACCENT, clip);
+                back.fill_round(Rect::new(r.x + 6 * u, r.bottom() - 3 * u, r.w - 12 * u, 2 * u), u, ACCENT, clip);
             }
             let color = match w.state {
                 State::Minimized => DIM,
@@ -1381,16 +1409,15 @@ impl Desktop {
     fn draw_menu(&self, back: &mut Canvas, clip: Rect) {
         let u = self.m.u;
         let r = self.menu_rect();
-        let s = self.shadow(r);
-        Self::darken(back, Rect::new(r.right(), s.y, s.right() - r.right(), s.h), clip, 110);
-        Self::darken(back, Rect::new(s.x, r.bottom(), r.right() - s.x, s.bottom() - r.bottom()), clip, 110);
-        back.fill_clipped(r, BORDER_FOCUS, clip);
-        back.fill_clipped(r.inset(u), MENU, clip);
+        let rad = self.m.radius;
+        self.cast_shadow(back, r, rad, clip);
+        back.fill_round(r, rad, BORDER_FOCUS, clip);
+        back.fill_round(r.inset(u), rad - u, MENU, clip);
         let ts = self.m.text;
         for (i, (label, _)) in self.menu.iter().enumerate() {
             let it = self.menu_item(i);
             if self.hover == Hit::MenuItem(i) {
-                back.fill_clipped(it, BUTTON_HOVER, clip);
+                back.fill_round(it, 5 * u, BUTTON_HOVER, clip);
             }
             if i > 0 && self.hover != Hit::MenuItem(i) && self.hover != Hit::MenuItem(i - 1) {
                 back.fill_clipped(Rect::new(it.x + 6 * u, it.y, it.w - 12 * u, u), BAR_LINE, clip);

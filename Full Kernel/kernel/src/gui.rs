@@ -186,6 +186,8 @@ impl Gui {
 /// Builds the desktop: wallpaper, the Terminal window (focused), and the
 /// Files and System windows (closed until opened from the launcher).
 pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, cpus: usize) {
+    // The desktop uses the smooth font; its sizes (title bars, the Terminal grid) are worked out from it below.
+    nova_gfx::set_smooth(true);
     let (w, h) = (screen.width(), screen.height());
     let mut desk = Desktop::new(w, h, SUBTITLE);
     let u = desk.m.u;

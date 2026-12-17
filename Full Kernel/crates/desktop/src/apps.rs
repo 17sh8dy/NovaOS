@@ -272,7 +272,7 @@ impl FilesView {
             c.text(p.x + 10 * u, p.y + 8 * u, s, ACCENT, &fit(&self.preview_name, s, p.w - 20 * u), p);
             let lh = text_height(s) + 2 * u;
             // Long lines wrap at the pane's width.
-            let per_line = ((p.w - 20 * u) / ((nova_gfx::font::WIDTH as i32 + 1) * s)).max(1) as usize;
+            let per_line = ((p.w - 20 * u) / nova_gfx::cell_size(s).0).max(1) as usize;
             let rows = self.preview.iter().flat_map(|line| {
                 let chars: Vec<char> = line.chars().collect();
                 let n = chars.len().div_ceil(per_line).max(1);

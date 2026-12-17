@@ -16,6 +16,44 @@ pub mod font;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Anti-aliased glyphs for printable ASCII at scales 1..=4 (made by `tools/make_font.py` from DejaVu Sans Mono;
+/// see NOTICE-FONT.txt). Per scale `s`: 95 cells of (7s x 11s) coverage bytes.
+static SMOOTH_FONT: &[u8] = include_bytes!("../smooth_font.bin");
+const SMOOTH_W: i32 = 7;
+const SMOOTH_H: i32 = 11;
+const SMOOTH_MAX_SCALE: i32 = 4;
+
+/// Whether text uses the smooth font (where it has the scale) instead of the 5x7 pixel font.
+static SMOOTH: AtomicBool = AtomicBool::new(false);
+
+/// Turns the smooth font on or off for everything drawn afterwards. Layout (cell and text sizes) follows,
+/// so switch it before laying out a screen, not in the middle of one.
+pub fn set_smooth(on: bool) {
+    SMOOTH.store(on, Ordering::Relaxed);
+}
+
+pub fn smooth() -> bool {
+    SMOOTH.load(Ordering::Relaxed)
+}
+
+/// True if text at `scale` is drawn with the smooth font.
+fn smooth_at(scale: i32) -> bool {
+    smooth() && (1..=SMOOTH_MAX_SCALE).contains(&scale)
+}
+
+/// Coverage bytes of `ch` at `scale` (a (7*scale) x (11*scale) cell), if the smooth font has it.
+fn smooth_glyph(ch: char, scale: i32) -> Option<&'static [u8]> {
+    let code = ch as u32;
+    if !(0x20..=0x7E).contains(&code) || !(1..=SMOOTH_MAX_SCALE).contains(&scale) {
+        return None;
+    }
+    let cell = |s: i32| (SMOOTH_W * s * SMOOTH_H * s) as usize;
+    let before: usize = (1..scale).map(|s| 95 * cell(s)).sum();
+    let at = before + (code - 0x20) as usize * cell(scale);
+    SMOOTH_FONT.get(at..at + cell(scale))
+}
 
 /// A colour as 0x00RRGGBB.
 pub type Color = u32;
@@ -207,10 +245,11 @@ impl Canvas {
         }
     }
 
-    /// Text in the 5x7 font, each font pixel `scale` x `scale`, clipped to `clip`.
+    /// Text at `scale`: the smooth font (cells of 7s x 11s) when it is on, else the 5x7 pixel font with each
+    /// font pixel `scale` x `scale`. Clipped to `clip`.
     pub fn text(&mut self, x: i32, y: i32, scale: i32, c: Color, s: &str, clip: Rect) {
         let clip = clip.intersect(&self.bounds());
-        let adv = (font::WIDTH as i32 + 1) * scale;
+        let adv = cell_size(scale).0;
         for (i, ch) in s.chars().enumerate() {
             let ox = x + i as i32 * adv;
             if ox >= clip.right() {
@@ -219,27 +258,230 @@ impl Canvas {
             if ox + adv <= clip.x {
                 continue;
             }
+            self.glyph(ox, y, scale, ch, c, None, clip);
+        }
+    }
+
+    /// One character cell with its background.
+    pub fn cell(&mut self, x: i32, y: i32, scale: i32, fg: Color, bg: Color, ch: char) {
+        let (cw, chh) = cell_size(scale);
+        self.fill(Rect::new(x, y, cw, chh), bg);
+        let clip = self.bounds();
+        self.glyph(x, y, scale, ch, fg, Some(bg), clip);
+    }
+
+    /// Draws one character whose cell has its top-left at (`ox`, `oy`). `bg` is what is under it when known
+    /// (the smooth font then mixes against it exactly instead of reading the pixel back).
+    #[allow(clippy::too_many_arguments)]
+    fn glyph(&mut self, ox: i32, oy: i32, scale: i32, ch: char, c: Color, bg: Option<Color>, clip: Rect) {
+        if smooth_at(scale) {
+            let (cw, chh) = (SMOOTH_W * scale, SMOOTH_H * scale);
+            if let Some(g) = smooth_glyph(ch, scale) {
+                let area = Rect::new(ox, oy, cw, chh).intersect(&clip).intersect(&self.bounds());
+                for y in area.y..area.bottom() {
+                    let row = &g[((y - oy) * cw) as usize..][..cw as usize];
+                    for x in area.x..area.right() {
+                        let cov = row[(x - ox) as usize] as u32;
+                        if cov == 0 {
+                            continue;
+                        }
+                        match bg {
+                            Some(b) => self.put(x, y, mix(b, c, cov)),
+                            None => self.blend(x, y, c, cov),
+                        }
+                    }
+                }
+                return;
+            }
+            // A character the smooth font lacks: the pixel font, centred in the bigger cell.
             let g = font::glyph9(ch);
+            let (dx, dy) = ((cw - font::WIDTH as i32 * scale) / 2, scale);
             for (row, bits) in g.iter().enumerate() {
                 for col in 0..font::WIDTH {
                     if bits & (0x10 >> col) != 0 {
-                        self.fill_clipped(Rect::new(ox + col as i32 * scale, y + row as i32 * scale, scale, scale), c, clip);
+                        self.fill_clipped(Rect::new(ox + dx + col as i32 * scale, oy + dy + row as i32 * scale, scale, scale), c, clip);
+                    }
+                }
+            }
+            return;
+        }
+        let g = font::glyph9(ch);
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..font::WIDTH {
+                if bits & (0x10 >> col) != 0 {
+                    self.fill_clipped(Rect::new(ox + col as i32 * scale, oy + row as i32 * scale, scale, scale), c, clip);
+                }
+            }
+        }
+    }
+}
+
+/// Integer square root (floor).
+fn isqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Coverage (0..=255) of the pixel at (`px`, `py`) by a quarter circle of `radius` whose centre is at
+/// pixel-edge coordinates (`cx`, `cy`): 255 inside, 0 outside, graded across one pixel at the edge.
+fn corner_coverage(px: i32, py: i32, cx: i32, cy: i32, radius: i32) -> u32 {
+    // Sixteenths of a pixel; the pixel's centre is half a pixel in.
+    let dx = (cx * 16 - (px * 16 + 8)) as i64;
+    let dy = (cy * 16 - (py * 16 + 8)) as i64;
+    let dist = isqrt((dx * dx + dy * dy) as u64) as i32;
+    let c = (radius * 16 - dist + 8).clamp(0, 16);
+    (c * 255 / 16) as u32
+}
+
+/// The four corner blocks of a rectangle, saved so a rounded shape can be cut out of what was drawn over them.
+pub struct Corners {
+    radius: i32,
+    blocks: [Vec<Color>; 4],
+}
+
+impl Canvas {
+    /// Blends `c` over the pixel at (`x`, `y`): `alpha` 0 leaves it, 255 replaces it.
+    pub fn blend(&mut self, x: i32, y: i32, c: Color, alpha: u32) {
+        if alpha == 0 || !self.bounds().contains(x, y) {
+            return;
+        }
+        let i = y as usize * self.w + x as usize;
+        self.px[i] = mix(self.px[i], c, alpha.min(255));
+    }
+
+    /// The corner rectangles of `r` (top-left, top-right, bottom-left, bottom-right), `radius` square each.
+    fn corner_rects(r: Rect, radius: i32) -> [Rect; 4] {
+        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        [Rect::new(r.x, r.y, rad, rad), Rect::new(r.right() - rad, r.y, rad, rad), Rect::new(r.x, r.bottom() - rad, rad, rad), Rect::new(r.right() - rad, r.bottom() - rad, rad, rad)]
+    }
+
+    /// Remembers the pixels under the four corners of `r`, to be given to [`Canvas::round_corners`].
+    pub fn save_corners(&self, r: Rect, radius: i32) -> Corners {
+        let rects = Self::corner_rects(r, radius);
+        let radius = rects[0].w;
+        let mut blocks: [Vec<Color>; 4] = Default::default();
+        for (b, cr) in blocks.iter_mut().zip(rects) {
+            for y in cr.y..cr.bottom() {
+                for x in cr.x..cr.right() {
+                    b.push(self.get(x, y).unwrap_or(0));
+                }
+            }
+        }
+        Corners { radius, blocks }
+    }
+
+    /// Makes the corners of `r` round: outside the quarter circles the saved pixels come back, with a
+    /// one-pixel soft edge. Call after drawing something that filled `r`, with the corners saved before.
+    pub fn round_corners(&mut self, r: Rect, saved: &Corners) {
+        let rad = saved.radius;
+        if rad <= 0 {
+            return;
+        }
+        let rects = Self::corner_rects(r, rad);
+        // Circle centres in pixel-edge coordinates, one per corner.
+        let centres = [(r.x + rad, r.y + rad), (r.right() - rad, r.y + rad), (r.x + rad, r.bottom() - rad), (r.right() - rad, r.bottom() - rad)];
+        for k in 0..4 {
+            let cr = rects[k];
+            let (cx, cy) = centres[k];
+            let mut i = 0;
+            for y in cr.y..cr.bottom() {
+                for x in cr.x..cr.right() {
+                    let under = saved.blocks[k][i];
+                    i += 1;
+                    let cov = corner_coverage(x, y, cx, cy, rad);
+                    if cov < 255
+                        && let Some(now) = self.get(x, y)
+                    {
+                        self.put(x, y, mix(under, now, cov));
                     }
                 }
             }
         }
     }
 
-    /// One character cell, (WIDTH+1) x (HEIGHT+2) font pixels, with its background.
-    pub fn cell(&mut self, x: i32, y: i32, scale: i32, fg: Color, bg: Color, ch: char) {
-        let (cw, chh) = cell_size(scale);
-        self.fill(Rect::new(x, y, cw, chh), bg);
-        let g = font::glyph9(ch);
-        for (row, bits) in g.iter().enumerate() {
-            for col in 0..font::WIDTH {
-                if bits & (0x10 >> col) != 0 {
-                    self.fill(Rect::new(x + col as i32 * scale, y + row as i32 * scale, scale, scale), fg);
+    /// Fills `r` with rounded corners (soft one-pixel edge), only inside `clip`.
+    pub fn fill_round(&mut self, r: Rect, radius: i32, c: Color, clip: Rect) {
+        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        let area = r.intersect(&clip).intersect(&self.bounds());
+        if area.is_empty() {
+            return;
+        }
+        let centres = [(r.x + rad, r.y + rad), (r.right() - rad, r.y + rad), (r.x + rad, r.bottom() - rad), (r.right() - rad, r.bottom() - rad)];
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let left = x < r.x + rad;
+                let right = x >= r.right() - rad;
+                let top = y < r.y + rad;
+                let bottom = y >= r.bottom() - rad;
+                let cov = match (left || right, top || bottom) {
+                    (true, true) => {
+                        let (cx, cy) = centres[(bottom as usize) * 2 + right as usize];
+                        corner_coverage(x, y, cx, cy, rad)
+                    }
+                    _ => 255,
+                };
+                if cov == 255 {
+                    self.put(x, y, c);
+                } else {
+                    self.blend(x, y, c, cov);
                 }
+            }
+        }
+    }
+
+    /// Blends `c` over a rounded rectangle by `amount`/255 (a translucent highlight), inside `clip`.
+    pub fn tint_round(&mut self, r: Rect, radius: i32, c: Color, amount: u32, clip: Rect) {
+        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        let area = r.intersect(&clip).intersect(&self.bounds());
+        let centres = [(r.x + rad, r.y + rad), (r.right() - rad, r.y + rad), (r.x + rad, r.bottom() - rad), (r.right() - rad, r.bottom() - rad)];
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let corner = (x < r.x + rad || x >= r.right() - rad) && (y < r.y + rad || y >= r.bottom() - rad);
+                let cov = if corner {
+                    let (cx, cy) = centres[((y >= r.bottom() - rad) as usize) * 2 + (x >= r.right() - rad) as usize];
+                    corner_coverage(x, y, cx, cy, rad)
+                } else {
+                    255
+                };
+                self.blend(x, y, c, amount * cov / 255);
+            }
+        }
+    }
+
+    /// A soft shadow around the rounded rectangle `r`: black fading out over `spread` pixels (strongest,
+    /// `strength`/255, right at the edge), drawn only where `clip` allows. Pixels under `r` are skipped
+    /// (the window is drawn over them).
+    pub fn shadow(&mut self, r: Rect, radius: i32, spread: i32, strength: u32, clip: Rect) {
+        let outer = Rect::new(r.x - spread, r.y - spread, r.w + 2 * spread, r.h + 2 * spread);
+        let area = outer.intersect(&clip).intersect(&self.bounds());
+        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
+        // Inner rectangle whose corners are the circle centres, in sixteenths of a pixel.
+        let (ix0, iy0, ix1, iy1) = ((r.x + rad) * 16, (r.y + rad) * 16, (r.right() - rad) * 16, (r.bottom() - rad) * 16);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let in_corner = (x < r.x + rad || x >= r.right() - rad) && (y < r.y + rad || y >= r.bottom() - rad);
+                if r.contains(x, y) && !in_corner {
+                    continue;
+                }
+                let (fx, fy) = (x * 16 + 8, y * 16 + 8);
+                let dx = (ix0 - fx).max(fx - ix1).max(0) as i64;
+                let dy = (iy0 - fy).max(fy - iy1).max(0) as i64;
+                let d = isqrt((dx * dx + dy * dy) as u64) as i32 - rad * 16; // sixteenths outside the shape
+                if d >= spread * 16 {
+                    continue;
+                }
+                let t = (d.max(0) as i64) * 256 / (spread as i64 * 16); // 0..256 across the fade
+                let falloff = (256 - t) * (256 - t) / 256; // quadratic, 256 at the edge
+                let a = (strength as i64 * falloff / 256) as u32;
+                self.blend(x, y, 0, a);
             }
         }
     }
@@ -248,17 +490,23 @@ impl Canvas {
 /// Width in pixels of `s` at `scale`.
 pub fn text_width(s: &str, scale: i32) -> i32 {
     let n = s.chars().count() as i32;
-    if n == 0 { 0 } else { (n * (font::WIDTH as i32 + 1) - 1) * scale }
+    if n == 0 {
+        0
+    } else if smooth_at(scale) {
+        n * SMOOTH_W * scale
+    } else {
+        (n * (font::WIDTH as i32 + 1) - 1) * scale
+    }
 }
 
 /// Height of a line of text (with descenders) at `scale`.
 pub fn text_height(scale: i32) -> i32 {
-    (font::HEIGHT as i32 + 2) * scale
+    cell_size(scale).1
 }
 
 /// Size of a console cell at `scale`.
 pub fn cell_size(scale: i32) -> (i32, i32) {
-    ((font::WIDTH as i32 + 1) * scale, (font::HEIGHT as i32 + 2) * scale)
+    if smooth_at(scale) { (SMOOTH_W * scale, SMOOTH_H * scale) } else { ((font::WIDTH as i32 + 1) * scale, (font::HEIGHT as i32 + 2) * scale) }
 }
 
 /// Cuts `s` to at most `max_px` wide at `scale`, ending in ".." if shortened.
@@ -266,7 +514,7 @@ pub fn fit(s: &str, scale: i32, max_px: i32) -> alloc::string::String {
     if text_width(s, scale) <= max_px {
         return alloc::string::String::from(s);
     }
-    let per = (font::WIDTH as i32 + 1) * scale;
+    let per = cell_size(scale).0;
     let n = ((max_px / per) - 2).max(0) as usize;
     let mut out: alloc::string::String = s.chars().take(n).collect();
     out.push_str("..");
@@ -363,5 +611,54 @@ mod tests {
         let mut c = Canvas::new(6, 9, 0);
         c.cell(0, 0, 1, 1, 2, ' ');
         assert!(c.pixels().iter().all(|&p| p == 2));
+    }
+
+    #[test]
+    fn smooth_font_data_is_complete_and_has_ink() {
+        assert_eq!(SMOOTH_FONT.len(), 95 * (SMOOTH_W * SMOOTH_H) as usize * (1 + 4 + 9 + 16));
+        for scale in 1..=SMOOTH_MAX_SCALE {
+            let a = smooth_glyph('A', scale).unwrap();
+            assert_eq!(a.len(), (SMOOTH_W * SMOOTH_H * scale * scale) as usize);
+            assert!(a.iter().any(|&b| b > 200), "an A has solid ink at scale {scale}");
+            assert!(smooth_glyph(' ', scale).unwrap().iter().all(|&b| b == 0), "a space is empty");
+        }
+        assert!(smooth_glyph('\u{e9}', 2).is_none() && smooth_glyph('A', 5).is_none());
+    }
+
+    #[test]
+    fn rounded_fill_cuts_the_corners_and_keeps_the_middle() {
+        let mut c = Canvas::new(40, 30, 0);
+        c.fill_round(Rect::new(0, 0, 40, 30), 8, 0xFFFFFF, c.bounds());
+        assert_eq!(c.get(20, 15), Some(0xFFFFFF));
+        assert_eq!(c.get(20, 0), Some(0xFFFFFF), "the straight edge is full");
+        assert_eq!(c.get(0, 0), Some(0), "the very corner is outside the circle");
+        assert_eq!(c.get(39, 29), Some(0));
+        let edge = c.get(1, 3).unwrap() & 0xFF;
+        assert!(edge > 0 && edge < 0xFF || c.get(1, 3) == Some(0xFFFFFF) || c.get(1, 3) == Some(0), "soft or hard, never garbage");
+    }
+
+    #[test]
+    fn corners_are_restored_after_a_square_fill() {
+        let mut c = Canvas::new(50, 40, 0x102030);
+        let r = Rect::new(5, 5, 40, 30);
+        let saved = c.save_corners(r, 8);
+        c.fill(r, 0xFFFFFF);
+        c.round_corners(r, &saved);
+        assert_eq!(c.get(5, 5), Some(0x102030), "the corner shows what was underneath");
+        assert_eq!(c.get(44, 34), Some(0x102030));
+        assert_eq!(c.get(25, 20), Some(0xFFFFFF));
+        assert_eq!(c.get(25, 5), Some(0xFFFFFF), "straight edges stay");
+    }
+
+    #[test]
+    fn shadow_fades_with_distance_and_leaves_the_inside_alone() {
+        let mut c = Canvas::new(100, 100, 0xFFFFFF);
+        let r = Rect::new(30, 30, 40, 40);
+        c.shadow(r, 6, 12, 200, c.bounds());
+        assert_eq!(c.get(50, 50), Some(0xFFFFFF), "under the window is untouched");
+        let near = c.get(50, 29).unwrap() & 0xFF;
+        let far = c.get(50, 22).unwrap() & 0xFF;
+        assert!(near < far, "darker near the window ({near} < {far})");
+        assert_eq!(c.get(50, 10), Some(0xFFFFFF), "beyond the spread nothing");
     }
 }

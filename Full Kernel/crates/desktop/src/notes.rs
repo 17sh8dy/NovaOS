@@ -422,7 +422,7 @@ impl Notes {
     // ---- Layout ----
 
     fn cell(&self) -> (i32, i32) {
-        ((nova_gfx::font::WIDTH as i32 + 1) * self.scale, text_height(self.scale) + 4 * self.u)
+        (nova_gfx::cell_size(self.scale).0, text_height(self.scale) + 4 * self.u)
     }
 
     fn bar_h(&self) -> i32 {

@@ -1000,7 +1000,7 @@ def apps_test(qmp, serial) -> str | None:
         launch("Settings")
         p = point(r"settings: controls: wallpaper next at \((\d+), (\d+)\)")
         click(*p)
-        if not wait_for(r"settings: lock after 10 min, UTC\+00:00, wallpaper Ocean"):
+        if not wait_for(r"settings: lock after 10 min, UTC\+00:00, 24-hour clock, wallpaper Ocean"):
             return "the wallpaper button did not change the setting"
         screenshot(qmp, "apps_settings")
 

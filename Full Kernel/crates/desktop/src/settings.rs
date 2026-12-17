@@ -4,6 +4,7 @@
 //!   (only matters when a password is set).
 //! * Time zone: the CMOS clock is usually UTC; this offset (in half hours) is
 //!   added for the taskbar clock and the lock screen.
+//! * Clock: 24-hour (13:05) or 12-hour (1:05 PM).
 //! * Wallpaper: one of four colour themes.
 //! * Password: opens the create/change card.
 //!
@@ -40,11 +41,13 @@ pub struct Settings {
     pub lock_minutes: u32,
     pub utc_offset_min: i32,
     pub theme: usize,
+    /// True: 13:05. False: 1:05 PM.
+    pub clock_24h: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lock_minutes: 10, utc_offset_min: 0, theme: 0 }
+        Self { lock_minutes: 10, utc_offset_min: 0, theme: 0, clock_24h: true }
     }
 }
 
@@ -76,6 +79,11 @@ impl Settings {
                         s.utc_offset_min = n;
                     }
                 }
+                "clock" => match v.to_ascii_lowercase().as_str() {
+                    "24h" | "24" => s.clock_24h = true,
+                    "12h" | "12" => s.clock_24h = false,
+                    _ => {}
+                },
                 "wallpaper" => {
                     if let Some(i) = THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(v)) {
                         s.theme = i;
@@ -89,9 +97,10 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         alloc::format!(
-            "# Nova settings (written by the Settings app; plain text, safe to edit)\nlock_minutes = {}\nutc_offset_minutes = {}\nwallpaper = {}\n",
+            "# Nova settings (written by the Settings app; plain text, safe to edit)\nlock_minutes = {}\nutc_offset_minutes = {}\nclock = {}\nwallpaper = {}\n",
             self.lock_minutes,
             self.utc_offset_min,
+            if self.clock_24h { "24h" } else { "12h" },
             THEMES[self.theme.min(THEMES.len() - 1)].name
         )
     }
@@ -114,6 +123,7 @@ impl Settings {
             }
             1 => self.utc_offset_min = (self.utc_offset_min + 30 * dir).clamp(MIN_OFFSET, MAX_OFFSET),
             2 => self.theme = (self.theme as i32 + dir).rem_euclid(THEMES.len() as i32) as usize,
+            3 => self.clock_24h = !self.clock_24h,
             _ => {}
         }
         *self != before
@@ -130,8 +140,10 @@ pub enum SettingsOut {
     Password,
 }
 
-const ROWS: usize = 4;
-const LABELS: [&str; ROWS] = ["Lock after idle", "Time zone", "Wallpaper", "Password"];
+const ROWS: usize = 5;
+/// The last row opens the password card instead of stepping a value.
+const PASSWORD_ROW: usize = ROWS - 1;
+const LABELS: [&str; ROWS] = ["Lock after idle", "Time zone", "Wallpaper", "Clock", "Password"];
 
 pub struct SettingsView {
     pub s: Settings,
@@ -170,7 +182,7 @@ impl SettingsView {
         let right = Rect::new(r.right() - bw - 6 * u, r.y + 5 * u, bw, r.h - 10 * u);
         let value_w = 150 * u;
         let left = Rect::new(right.x - value_w - bw, right.y, bw, right.h);
-        if i == 3 {
+        if i == PASSWORD_ROW {
             let label = self.password_button();
             let pw = text_width(label, self.scale) + 24 * u;
             let b = Rect::new(r.right() - pw - 6 * u, r.y + 5 * u, pw, r.h - 10 * u);
@@ -197,7 +209,7 @@ impl SettingsView {
             }
             self.sel = i;
             let (l, r) = self.controls(i, w);
-            if i == 3 {
+            if i == PASSWORD_ROW {
                 return if l.contains(x, y) { SettingsOut::Password } else { SettingsOut::None };
             }
             let dir = if l.contains(x, y) {
@@ -218,12 +230,12 @@ impl SettingsView {
             KeyIn::Down | KeyIn::Tab => self.sel = (self.sel + 1).min(ROWS - 1),
             KeyIn::Left | KeyIn::Right => {
                 let dir = if k == KeyIn::Left { -1 } else { 1 };
-                if self.sel < 3 && self.s.step(self.sel, dir) {
+                if self.sel < PASSWORD_ROW && self.s.step(self.sel, dir) {
                     return SettingsOut::Changed;
                 }
             }
             KeyIn::Enter | KeyIn::Char(' ') => {
-                if self.sel == 3 {
+                if self.sel == PASSWORD_ROW {
                     return SettingsOut::Password;
                 }
                 if self.s.step(self.sel, 1) {
@@ -240,6 +252,7 @@ impl SettingsView {
             0 => self.s.lock_text(),
             1 => offset_text(self.s.utc_offset_min),
             2 => String::from(THEMES[self.s.theme.min(THEMES.len() - 1)].name),
+            3 => String::from(if self.s.clock_24h { "24-hour" } else { "12-hour" }),
             _ => String::from(if self.password_set { "Set" } else { "Not set" }),
         }
     }
@@ -260,7 +273,7 @@ impl SettingsView {
             let ty = r.y + (r.h - text_height(s)) / 2 + u;
             c.text(r.x + 14 * u, ty, s, INK, label, r);
             let (l, rt) = self.controls(i, w);
-            if i == 3 {
+            if i == PASSWORD_ROW {
                 ui::button_on(c, l, self.password_button(), s, u);
                 let v = self.value(i);
                 c.text(l.x - text_width(&v, s) - 14 * u, ty, s, DIM, &v, r);
@@ -311,9 +324,9 @@ mod tests {
 
     #[test]
     fn file_round_trip_and_bad_values() {
-        let s = Settings { lock_minutes: 5, utc_offset_min: 330, theme: 2 };
+        let s = Settings { lock_minutes: 5, utc_offset_min: 330, theme: 2, clock_24h: false };
         let text = s.to_text();
-        assert!(text.contains("wallpaper = Forest"));
+        assert!(text.contains("wallpaper = Forest") && text.contains("clock = 12h"));
         assert_eq!(Settings::parse(&text), s);
         assert_eq!(Settings::parse(""), Settings::default());
         let bad = "lock_minutes = 7\nutc_offset_minutes = 9999\nwallpaper = Plaid\nnonsense\n# c = 1\nutc_offset_minutes=-45";
@@ -338,9 +351,13 @@ mod tests {
         v.key(KeyIn::Left);
         assert_eq!(v.s.theme, THEMES.len() - 1, "themes wrap around");
         v.key(KeyIn::Down);
+        assert!(v.s.clock_24h);
+        assert_eq!(v.key(KeyIn::Enter), SettingsOut::Changed, "Enter flips the clock format");
+        assert!(!v.s.clock_24h);
+        v.key(KeyIn::Down);
         assert_eq!(v.key(KeyIn::Enter), SettingsOut::Password);
         v.key(KeyIn::Down);
-        assert_eq!(v.selected(), 3);
+        assert_eq!(v.selected(), 4);
     }
 
     #[test]
@@ -353,7 +370,7 @@ mod tests {
         let (x, y) = v.control_center(0, false, w);
         v.click(x, y, w);
         assert_eq!(v.s.lock_minutes, 5);
-        let (x, y) = v.control_center(3, true, w);
+        let (x, y) = v.control_center(4, true, w);
         assert_eq!(v.click(x, y, w), SettingsOut::Password);
         let r = v.row_rect(2, w);
         assert_eq!(v.click(r.x + 5, r.y + 5, w), SettingsOut::None, "the label only selects");

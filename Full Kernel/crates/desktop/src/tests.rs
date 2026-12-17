@@ -221,8 +221,15 @@ fn compose_draws_windows_in_order() {
     // Focused title bar colour, unfocused one different.
     let t2 = d.window(2).unwrap().rect;
     let t1 = d.window(1).unwrap().rect;
-    assert_eq!(back.get(t2.x + 5, t2.y + 3), Some(TITLE_FOCUS));
-    assert_eq!(back.get(t1.x + 5, t1.y + 3), Some(TITLE));
+    // The title bar fades from a lighter top to its base colour, so compare brightness, not exact colours.
+    let lum = |c: u32| (c >> 16 & 0xFF) + (c >> 8 & 0xFF) + (c & 0xFF);
+    let (f_top, f_low) = (back.get(t2.x + 60, t2.y + 2).unwrap(), back.get(t2.x + 60, t2.y + 12).unwrap());
+    let (u_top, u_low) = (back.get(t1.x + 60, t1.y + 2).unwrap(), back.get(t1.x + 60, t1.y + 12).unwrap());
+    assert!(lum(f_top) > lum(f_low), "the title bar is lighter at the top");
+    assert!(lum(f_low) > lum(u_low), "the focused title bar is brighter than an unfocused one");
+    assert!(lum(u_top) >= lum(u_low));
+    // Round corners: the very corner pixel of a window shows what is under it, not the frame.
+    assert_ne!(back.get(t2.x, t2.y), Some(BORDER_FOCUS), "the window's corner is rounded off");
     // Taskbar.
     assert_eq!(back.get(W as i32 - 2, H as i32 - 2), Some(BAR));
     // Pointer: black tip.

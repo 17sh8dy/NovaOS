@@ -178,7 +178,16 @@ fn local_time(mut t: nova_x86::rtc::DateTime) -> nova_x86::rtc::DateTime {
 }
 
 fn format_clock(t: &nova_x86::rtc::DateTime) -> String {
-    alloc::format!("{:02}:{:02}", t.hour, t.minute)
+    if crate::system::settings().clock_24h {
+        return alloc::format!("{:02}:{:02}", t.hour, t.minute);
+    }
+    let (h12, suffix) = match t.hour {
+        0 => (12, "AM"),
+        1..=11 => (t.hour, "AM"),
+        12 => (12, "PM"),
+        h => (h - 12, "PM"),
+    };
+    alloc::format!("{h12}:{:02} {suffix}", t.minute)
 }
 
 /// "Tuesday 17 November 2026" (for the lock screen).
@@ -337,9 +346,10 @@ fn log_controls(id: u32) {
                 Some(alloc::format!("calc: buttons: {}", parts.join(", ")))
             }
             SETTINGS => Some(alloc::format!(
-                "settings: controls: wallpaper next at {}, lock next at {}, password at {}",
+                "settings: controls: wallpaper next at {}, lock next at {}, password at {}, clock next at {}",
                 at(g.settings.control_center(2, true, w)),
                 at(g.settings.control_center(0, true, w)),
+                at(g.settings.control_center(4, true, w)),
                 at(g.settings.control_center(3, true, w))
             )),
             NOTES => {
@@ -449,9 +459,10 @@ fn settings_changed() {
     };
     let r = crate::system::save(s);
     kprintln!(
-        "settings: lock after {} min, {}, wallpaper {}{}",
+        "settings: lock after {} min, {}, {} clock, wallpaper {}{}",
         s.lock_minutes,
         nova_desktop::settings::offset_text(s.utc_offset_min),
+        if s.clock_24h { "24-hour" } else { "12-hour" },
         nova_desktop::settings::THEMES[s.theme].name,
         if r.is_err() { " (not saved)" } else { "" }
     );

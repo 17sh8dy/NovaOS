@@ -23,7 +23,7 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
 * USB: a device that fails its first descriptor/address request is retried up to 3 times with a port reset. On the
   ASUS port 14 (a Razer mouse) now works on attempt 2. Still failing: the second controller's port 2 ("the controller
   did not answer a command" after two retries) and its port 8 ("could not read the configuration").
-* Not yet done: the Dell `qemu-test.sh` run, the user-visible docs for scrollback in README.
+* Dell `qemu-test.sh` (Secure Boot in QEMU) passed 4 of 4 with this kernel. Not yet done: scrollback in the README.
 
 ## 2026-12-10 (later): https (TLS 1.3 and certificate checking)
 
