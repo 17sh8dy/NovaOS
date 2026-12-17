@@ -195,6 +195,25 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
+/// One number from the CPU's hardware random generator (RDRAND). `None` if the
+/// CPU has none, or it gives nothing usable.
+pub fn rdrand64() -> Option<u64> {
+    if cpuid(1, 0).2 & (1 << 30) == 0 {
+        return None;
+    }
+    for _ in 0..16 {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: CPUID says the instruction exists; it only writes the two registers and flags.
+        unsafe { core::arch::asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack)) };
+        // Some firmware leaves it returning all ones after a resume; never accept that.
+        if ok != 0 && value != u64::MAX && value != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// True if the CPU supports the no-execute page bit.
 pub fn has_nx() -> bool {
     let (max_ext, ..) = cpuid(0x8000_0000, 0);

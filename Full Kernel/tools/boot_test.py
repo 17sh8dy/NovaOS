@@ -10,8 +10,10 @@ build/boot_test.png and the full serial log to build/serial.log.
 import hashlib
 import http.server
 import json
+import pathlib
 import re
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -609,7 +611,7 @@ def login_test(qmp, serial, password) -> str | None:
     return None
 
 
-def net_test(qmp, serial) -> str | None:
+def net_test(qmp, serial, pki=None) -> str | None:
     """Networking through QEMU's user-mode network and a virtio-net card: DHCP gives
     10.0.2.15, the shell's `ip`, `ping` (the gateway answers four times), `dns`
     (any clean answer: the host may be offline), `dhcp` (asking again) and `http`
@@ -649,12 +651,77 @@ def net_test(qmp, serial) -> str | None:
     type_text(qmp, "dns example.com\n")
     m = wait_for(r"con: (example\.com is \d+\.\d+\.\d+\.\d+|cannot resolve example\.com: [^\n]+)", 20)
     print("Net: dns example.com ->", m.group(1) if m else "(no answer)")
-    return http_test(qmp, wait_for)
+    # `selftest` runs router ping, dns, ping, http and https in one go and reports each.
+    type_text(qmp, "selftest\n")
+    m = wait_for(r"con: selftest: (\d+) of (\d+) passed", 120)
+    if not m:
+        return "selftest did not finish"
+    log = read_log(serial)
+    if not re.search(r"con: PASS: ping the router 10\.0\.2\.2", log):
+        return "selftest: pinging the router did not pass"
+    print(f"Net: selftest -> {m.group(1)} of {m.group(2)} passed (the real-internet steps depend on the host)")
+    if (err := http_test(qmp, wait_for)):
+        return err
+    if pki:
+        return https_test(qmp, wait_for, serial, pathlib.Path(pki))
+    return None
+
+
+def https_test(qmp, wait_for, serial, pki) -> str | None:
+    """TLS from inside the guest, against servers on the host using certificates
+    from `test_tls.py --pki` (the kernel must be built with NOVA_TEST_ROOT set to
+    that root). Then, if the host is online, two real sites."""
+    big = "".join(f"secure line {i:06d}\n" for i in range(8000)).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(big)))
+            self.end_headers()
+            self.wfile.write(big)
+
+    def serve(name):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(pki / f"{name}.chain.pem", pki / f"{name}.key")
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.handle_error = lambda *args: None
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    good, bad = serve("server"), serve("selfsigned")
+    digest = hashlib.sha256(big).hexdigest()
+    try:
+        for keys, expect, why in [
+            (f"https 10.0.2.2:{good.server_address[1]}\n", rf"con: {len(big)} bytes, sha256 {digest}", "the page did not arrive intact over TLS"),
+            (f"https 10.0.2.2:{bad.server_address[1]}\n", r"con: https: the certificate is not signed by an authority Nova trusts", "a self-signed certificate was not refused"),
+        ]:
+            type_text(qmp, keys)
+            if not wait_for(expect, 60):
+                return f"after {keys.strip()!r}: {why}"
+    finally:
+        good.shutdown()
+        bad.shutdown()
+    # Informational: real sites, through the host's connection.
+    for site in ["example.com", "github.com"]:
+        type_text(qmp, f"https {site}\n")
+        started, m, tail = time.time(), None, ""
+        while time.time() - started < 60 and not m:
+            time.sleep(0.5)
+            tail = read_log(serial).split(f"con: nova> https {site}")[-1]
+            m = re.search(r"con: (\d+ bytes, sha256|https: [^\n]+)", tail)
+        status = re.search(r"con: (HTTP \d+[^\n]*)", tail)
+        print(f"Net: https {site} ->", f"{status.group(1) if status else ''} {m.group(1) if m else '(no answer)'}")
+    return None
 
 
 def http_test(qmp, wait_for) -> str | None:
     """Fetches from a local server: a short page, 300 KB (many windows of data, checked
-    by its SHA-256), a chunked answer, a 404, a refused port and an https address."""
+    by its SHA-256), a chunked answer, a 404 and a refused port."""
     big = "".join(f"line {i:06d} of the big file\n" for i in range(11000)).encode()
     pages = {"/hello": b"hello from the host\n", "/big": big}
 
@@ -692,7 +759,6 @@ def http_test(qmp, wait_for) -> str | None:
         (f"http {base}/chunked\n", r"con: chunked works", "the chunked answer was not decoded"),
         (f"http {base}/missing\n", r"con: HTTP 404", "a missing page should say 404"),
         (f"http 10.0.2.2:{closed_port}\n", r"con: http: (connection refused|connection reset|timed out)", "a closed port should fail cleanly"),
-        ("http https://example.com\n", r"con: http: https needs TLS", "https should be refused with a reason"),
     ]
     try:
         for keys, expect, why in steps:
@@ -1272,6 +1338,7 @@ def main() -> int:
     ap.add_argument("--then-key", action="store_true", help="after the --expect text appears, press a key and require 'restart stopped' in the log and QEMU still running")
     ap.add_argument("--nsh", action="store_true", help="the user-space shell: pipelines, cd, background jobs, Ctrl+C, exit")
     ap.add_argument("--login", metavar="PASSWORD", help="the kernel was built with this test password: lock screen, wrong/right password, lock, Ctrl+Alt+L, passwd")
+    ap.add_argument("--https-pki", metavar="DIR", help="with --net: also test https, with the certificates test_tls.py --pki put in DIR (build the kernel with NOVA_TEST_ROOT=DIR/root-ec.der)")
     ap.add_argument("--net", action="store_true", help="attach a virtio network card (user-mode network) and test DHCP, ping and DNS from the shell")
     ap.add_argument("--apps", action="store_true", help="Calculator, Notes, Settings, maximise/resize, the /system folder")
     ap.add_argument("--desktop", action="store_true", help="use the desktop: launcher, Files, dragging, focus, System, taskbar")
@@ -1405,7 +1472,7 @@ def main() -> int:
                 print("Login: started locked, keys never reached the shell, wrong passwords refused, unlock, lock, Ctrl+Alt+L and passwd all worked")
 
         if ok and opts.net and not opts.expect:
-            problem = net_test(qmp, serial)
+            problem = net_test(qmp, serial, opts.https_pki)
             if problem:
                 ok = False
                 reason = "net test: " + problem

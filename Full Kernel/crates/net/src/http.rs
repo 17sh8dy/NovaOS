@@ -1,30 +1,32 @@
 //! A small HTTP/1.1 client's messages: split a URL, build a GET request, and
 //! read the response (Content-Length, chunked, or until the connection closes).
-//! Plain `http` only: `https` needs TLS, which Nova does not have yet.
+//! `https` is the same messages inside TLS, which the kernel adds (`crates/tls`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The largest body accepted.
-pub const MAX_BODY: usize = 1024 * 1024;
+pub const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Url {
+    /// `https`: the connection is to be encrypted.
+    pub secure: bool,
     pub host: String,
     pub port: u16,
     /// Starts with `/` and includes any query.
     pub path: String,
 }
 
-/// `http://host[:port][/path]`; the `http://` may be left out.
+/// `http://host[:port][/path]` or `https://...`; without either it is `http`.
 pub fn parse_url(url: &str) -> Result<Url, &'static str> {
-    if url.starts_with("https://") {
-        return Err("https needs TLS, which Nova does not have yet (try http://)");
-    }
-    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let (secure, rest) = match url.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (false, url.strip_prefix("http://").unwrap_or(url)),
+    };
     if rest.contains("://") {
-        return Err("only http:// addresses work");
+        return Err("only http:// and https:// addresses work");
     }
     // Spaces or control characters would let a URL add its own request lines.
     if rest.bytes().any(|b| b <= b' ' || b >= 0x7F) {
@@ -40,17 +42,17 @@ pub fn parse_url(url: &str) -> Result<Url, &'static str> {
     }
     let (host, port) = match authority.split_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p != 0).ok_or("not a valid port")?),
-        None => (authority, 80),
+        None => (authority, if secure { 443 } else { 80 }),
     };
     if host.is_empty() {
         return Err("no host name in the address");
     }
     let path = if path.starts_with('/') { String::from(path) } else { alloc::format!("/{path}") };
-    Ok(Url { host: String::from(host), port, path })
+    Ok(Url { secure, host: String::from(host), port, path })
 }
 
 pub fn build_get(url: &Url) -> Vec<u8> {
-    let port = if url.port == 80 { String::new() } else { alloc::format!(":{}", url.port) };
+    let port = if url.port == if url.secure { 443 } else { 80 } { String::new() } else { alloc::format!(":{}", url.port) };
     alloc::format!("GET {} HTTP/1.1\r\nHost: {}{port}\r\nUser-Agent: Nova\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", url.path, url.host).into_bytes()
 }
 
@@ -111,7 +113,7 @@ pub fn parse_response(mut d: &[u8], closed: bool) -> Result<Option<Response>, &'
                 return response(body);
             }
             if size > MAX_BODY - body.len() {
-                return Err("the answer is larger than 1 MiB");
+                return Err("the answer is larger than 2 MiB");
             }
             if d.len() < size + 2 {
                 return need_more;
@@ -126,12 +128,12 @@ pub fn parse_response(mut d: &[u8], closed: bool) -> Result<Option<Response>, &'
     if let Some(len) = get("content-length") {
         let len: usize = len.parse().map_err(|_| "bad Content-Length")?;
         if len > MAX_BODY {
-            return Err("the answer is larger than 1 MiB");
+            return Err("the answer is larger than 2 MiB");
         }
         return if d.len() >= len { response(d[..len].to_vec()) } else { need_more };
     }
     if d.len() > MAX_BODY {
-        return Err("the answer is larger than 1 MiB");
+        return Err("the answer is larger than 2 MiB");
     }
     if closed { response(d.to_vec()) } else { Ok(None) }
 }
@@ -142,11 +144,12 @@ mod tests {
 
     #[test]
     fn urls() {
-        let u = |h: &str, port, p: &str| Ok(Url { host: h.into(), port, path: p.into() });
+        let u = |h: &str, port, p: &str| Ok(Url { secure: false, host: h.into(), port, path: p.into() });
         assert_eq!(parse_url("http://example.com"), u("example.com", 80, "/"));
         assert_eq!(parse_url("10.0.2.2:8000/a/b?c=1#top"), u("10.0.2.2", 8000, "/a/b?c=1"));
         assert_eq!(parse_url("example.com?x"), u("example.com", 80, "/?x"));
-        for bad in ["https://example.com", "ftp://x", "http://", "a b", "x/\r\nEvil: 1", "me@host", "host:0", "host:99999"] {
+        assert_eq!(parse_url("https://example.com/x"), Ok(Url { secure: true, host: "example.com".into(), port: 443, path: "/x".into() }));
+        for bad in ["ftp://x", "http://", "a b", "x/\r\nEvil: 1", "me@host", "host:0", "host:99999"] {
             assert!(parse_url(bad).is_err(), "{bad:?}");
         }
         let get = String::from_utf8(build_get(&parse_url("h:81/p").unwrap())).unwrap();

@@ -49,6 +49,9 @@
 param([switch]$DebugBuild, [string]$Fault = '', [switch]$NoDisks, [string]$Safe = '', [switch]$X2Apic, [string]$ApPage = '',
       [switch]$Password, [string]$TestPassword = '')
 
+# The extra certificate authority for QEMU tests must never reach a real PC.
+if ($NoDisks -or $Safe) { Remove-Item Env:NOVA_TEST_ROOT -ErrorAction SilentlyContinue }
+
 # The record Nova stores instead of a password (same format as crates/auth):
 # nova-pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>
 function New-PasswordRecord([byte[]]$secret) {

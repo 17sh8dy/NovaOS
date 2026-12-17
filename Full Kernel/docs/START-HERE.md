@@ -8,13 +8,40 @@ detail; this page is the orientation + current state.
 Machine-specific details (the signing machine's address, drive letters, which PC) are NOT in git (public
 repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignored). Read it too.
 
+## 2026-12-16: the network works on the ASUS (Realtek), https confirmed on real hardware
+
+* `selftest` on the ASUS: router ping, DNS, ping 1.1.1.1, `http://example.com` and `https://example.com` (TLS 1.3 with
+  the certificate checked against the built-in roots) all passed, 5 of 5. Same again after `nicreset` + `dhcp`.
+* The fix that worked: the Realtek card is **reset and started again with empty rings just before DHCP** (`net.rs`,
+  `Rtl8168::reinit`). Before that the card received only 16 frames (one lap of the ring) at boot, mostly with empty
+  data, and then stalled. Also kept from the diagnosis runs: card memory below 4 GiB, PCIe Relaxed Ordering off next
+  to No Snoop, the 64-bit C+ bit off, the receive descriptor's second word cleared when it is handed back, a re-read
+  of frames that look empty (counters in `ip`). **The exact root cause is not proven**; the restart is what changed
+  the result. `ip` shows the ring state and zero-frame counters if it ever comes back.
+* New shell commands: `selftest` (each network step with PASS/FAIL), `nicreset` (restart the card; then `dhcp`).
+* Terminal scrollback: mouse wheel over the Terminal, Shift+PageUp/PageDown (2000 rows, new output snaps back).
+* USB: a device that fails its first descriptor/address request is retried up to 3 times with a port reset. On the
+  ASUS port 14 (a Razer mouse) now works on attempt 2. Still failing: the second controller's port 2 ("the controller
+  did not answer a command" after two retries) and its port 8 ("could not read the configuration").
+* Not yet done: the Dell `qemu-test.sh` run, the user-visible docs for scrollback in README.
+
+## 2026-12-10 (later): https (TLS 1.3 and certificate checking)
+
+* `crates/crypto` (SHA-2, HKDF, X25519, ChaCha20-Poly1305, RSA and ECDSA verification), `crates/tls` (TLS 1.3 client,
+  X.509 chain and host-name checks, Mozilla's roots in `roots.bin`, rebuilt by `tools/make_roots.py`). Shell: `https ADDRESS`.
+* Tested: published vectors; `python tools/test_tls.py` (OpenSSL servers: good certificates connect, expired, wrong
+  name, untrusted, self-signed etc. are refused); `cargo run -p nova-tls --example get -- HOST` against real sites;
+  in QEMU `https example.com` and `https github.com`. **Written by one author and reviewed by nobody else.**
+* Limits: TLS 1.3 only, only ChaCha20-Poly1305 with X25519 (a server without them is refused), **no revocation
+  checking**, the certificate dates use the PC's clock (local time on a Windows PC), needs RDRAND, answers up to 2 MiB.
+* A QEMU test can add its own authority with `NOVA_TEST_ROOT` (build.ps1 clears it for `-NoDisks` / `-Safe`).
+
 ## 2026-12-10: TCP and a plain-HTTP client (QEMU only)
 
 * `crates/net/src/tcp.rs` (client connections: handshake, close, retransmission, windows, out-of-order data) and
   `http.rs` (GET; Content-Length, chunked or until close; 1 MiB cap). New shell command: `http ADDRESS`, which prints
   the status, size, SHA-256 and the first 20 lines. `boot_test.py --net` now fetches from a server it runs on the host.
-* **No `https`:** that needs TLS 1.3 (see "Vexa on Nova" in the roadmap). Not tried on the ASUS, where the Realtek
-  card still has to be confirmed working (last stick: commit 7d417e6, result not recorded).
+* `https` came later the same day (above); confirmed on the ASUS on 2026-12-16 (top of this page).
 * QEMU's user network on this PC does not answer a connection to a closed port, so `http` times out there (15 s).
 * The user's plan for updates is GitHub Releases; **not to be built yet**.
 
@@ -167,6 +194,6 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
 
 ## Next ideas
 
-Confirm Realtek on the ASUS; TLS 1.3 (for https), then Vexa on Nova (roadmap); Notes selection + clipboard;
+Fix the remaining USB ports (second controller, port 2 and 8); then Vexa on Nova (roadmap); Notes selection + clipboard;
 USB hubs; USB storage; MSI; window resize; signals/redirection; FADT-based reset
 (the safety net uses port 0xCF9, then the keyboard controller, then a triple fault; only QEMU-tested).

@@ -210,7 +210,9 @@ fscheck         check the disk's file system; sync: write everything out
 usb             USB keyboards and mice attached
 ip              the network card and address (ifconfig, net); dhcp asks again
 ping HOST       echo requests to a name or address; dns NAME looks a name up
-http ADDRESS    fetch a web page over plain http (no https yet)
+nicreset        reset and restart the network card (Realtek), then run dhcp
+selftest        check the network step by step: router, DNS, ping, http, https
+http ADDRESS    fetch a web page; https ADDRESS: encrypted, certificate checked
 version         kernel version
 panic           deliberately crash the kernel (shows the panic screen)
 lock            lock the screen (asks for a password first if none is set)
@@ -454,7 +456,7 @@ pub fn execute(line: &str) {
         },
         "version" => outln(&alloc::format!("Nova kernel {} (x86_64, {} CPUs)", env!("CARGO_PKG_VERSION"), cpu::online_count())),
         "panic" => panic!("the 'panic' shell command was run"),
-        "ip" | "net" | "ifconfig" | "dhcp" | "dns" | "nslookup" | "ping" | "http" => {
+        "ip" | "net" | "ifconfig" | "nicreset" | "selftest" | "dhcp" | "dns" | "nslookup" | "ping" | "http" | "https" => {
             crate::net::command(cmd, rest, &mut |t, err| if err { errln(t) } else { outln(t) });
         }
         "usb" => {

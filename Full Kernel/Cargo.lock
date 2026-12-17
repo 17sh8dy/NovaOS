@@ -33,6 +33,13 @@ name = "nova-console"
 version = "0.1.0"
 
 [[package]]
+name = "nova-crypto"
+version = "0.1.0"
+dependencies = [
+ "nova-auth",
+]
+
+[[package]]
 name = "nova-desktop"
 version = "0.1.0"
 dependencies = [
@@ -68,6 +75,7 @@ dependencies = [
  "nova-auth",
  "nova-bootinfo",
  "nova-console",
+ "nova-crypto",
  "nova-desktop",
  "nova-elf",
  "nova-fs",
@@ -81,6 +89,7 @@ dependencies = [
  "nova-ps2",
  "nova-realtek",
  "nova-safety",
+ "nova-tls",
  "nova-usb",
  "nova-x86",
 ]
@@ -115,6 +124,13 @@ version = "0.1.0"
 [[package]]
 name = "nova-safety"
 version = "0.1.0"
+
+[[package]]
+name = "nova-tls"
+version = "0.1.0"
+dependencies = [
+ "nova-crypto",
+]
 
 [[package]]
 name = "nova-usb"

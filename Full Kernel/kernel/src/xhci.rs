@@ -417,13 +417,13 @@ impl Controller {
     }
 
     /// Resets/enables root port `p` and returns the speed of what is attached.
-    fn reset_port(&mut self, p: u8) -> Result<Speed, &'static str> {
+    fn reset_port(&mut self, p: u8, force: bool) -> Result<Speed, &'static str> {
         if self.portsc(p) & PORT_CONNECTED == 0 {
             return Err("nothing connected");
         }
         let op = self.op;
         let off = Self::portsc_off(p);
-        if !self.usb3[p as usize] && self.portsc(p) & PORT_ENABLED == 0 {
+        if !self.usb3[p as usize] && (force || self.portsc(p) & PORT_ENABLED == 0) {
             self.set_port(p, PORT_RESET);
             if !interrupts::wait_until(500, || rd(op, off) & PORT_RESET_CHANGE != 0) {
                 return Err("port reset did not finish");
@@ -439,8 +439,8 @@ impl Controller {
     }
 
     /// Brings up the device on port `p`. Returns a description for the log.
-    fn attach(&mut self, p: u8) -> Result<String, &'static str> {
-        let speed = self.reset_port(p)?;
+    fn attach(&mut self, p: u8, force_reset: bool) -> Result<String, &'static str> {
+        let speed = self.reset_port(p, force_reset)?;
         let ev = self.command(Trb::enable_slot())?;
         let slot = ev.slot();
         if slot == 0 || slot > self.max_slots {
@@ -646,11 +646,29 @@ impl Controller {
         }
     }
 
+    /// Brings up the device on `p`. A device that does not answer its first descriptor request is often
+    /// just slow to wake up: reset the port and try again, up to three times, before giving up.
     fn attach_and_log(&mut self, p: u8) {
-        match self.attach(p) {
-            Ok(text) => crate::kprintln!("usb: port {p}: {text}"),
-            Err("no driver for this device") => {}
-            Err(e) => crate::kprintln!("usb: port {p}: {e}"),
+        const RETRYABLE: [&str; 3] = ["could not read the device descriptor", "Address Device failed", "bad device descriptor"];
+        for attempt in 1..=3u32 {
+            match self.attach(p, attempt > 1) {
+                Ok(text) => {
+                    if attempt > 1 {
+                        crate::kprintln!("usb: port {p}: worked on attempt {attempt}");
+                    }
+                    crate::kprintln!("usb: port {p}: {text}");
+                    return;
+                }
+                Err("no driver for this device") => return,
+                Err(e) if attempt < 3 && RETRYABLE.contains(&e) => {
+                    crate::kprintln!("usb: port {p}: {e} (attempt {attempt}): resetting the port and trying again");
+                    sched::sleep_ms(200 * attempt as u64);
+                }
+                Err(e) => {
+                    crate::kprintln!("usb: port {p}: {e}");
+                    return;
+                }
+            }
         }
     }
 

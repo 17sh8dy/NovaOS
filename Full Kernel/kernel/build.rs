@@ -9,6 +9,12 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
     println!("cargo:rerun-if-changed=build.rs");
 
+    // For QEMU tests only: NOVA_TEST_ROOT names a DER certificate the kernel also
+    // trusts. Normally empty. (tools/build.ps1 clears it for real-hardware builds.)
+    println!("cargo:rerun-if-env-changed=NOVA_TEST_ROOT");
+    let test_root = std::env::var("NOVA_TEST_ROOT").ok().filter(|p| !p.is_empty()).map(|p| std::fs::read(p).expect("NOVA_TEST_ROOT")).unwrap_or_default();
+    std::fs::write(std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("test_root.der"), test_root).unwrap();
+
     // One tiny entry stub per interrupt vector. Where the CPU pushes no error
     // code, a dummy 0 is pushed so every stub leaves the same stack layout.
     let mut asm = String::new();

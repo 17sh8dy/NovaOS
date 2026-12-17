@@ -36,12 +36,19 @@ pub struct Grid {
     color: Color,
     /// Rows that have scrolled off the top since the last call to [`Grid::take_scrolled`].
     scrolled: usize,
+    /// Rows that scrolled off the top, oldest first (at most [`HISTORY_ROWS`]).
+    history: alloc::collections::VecDeque<Vec<Cell>>,
+    /// How many rows back in the history the view is (0 = the live grid).
+    view: usize,
 }
+
+/// Rows of scrollback kept.
+pub const HISTORY_ROWS: usize = 2000;
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Self {
         let (cols, rows) = (cols.max(1), rows.max(1));
-        Self { cols, rows, cells: alloc::vec![BLANK; cols * rows], dirty: alloc::vec![true; rows], cx: 0, cy: 0, color: COLOR_DEFAULT, scrolled: 0 }
+        Self { cols, rows, cells: alloc::vec![BLANK; cols * rows], dirty: alloc::vec![true; rows], cx: 0, cy: 0, color: COLOR_DEFAULT, scrolled: 0, history: alloc::collections::VecDeque::new(), view: 0 }
     }
 
     pub fn cols(&self) -> usize {
@@ -54,8 +61,40 @@ impl Grid {
         (self.cx, self.cy)
     }
 
+    /// The cell shown at (`col`, `row`): from the scrollback if the view is scrolled back.
     pub fn cell(&self, col: usize, row: usize) -> Cell {
+        if self.view > 0 {
+            let v = self.history.len() - self.view + row;
+            if v < self.history.len() {
+                return self.history[v].get(col).copied().unwrap_or(BLANK);
+            }
+            return self.cells[(v - self.history.len()) * self.cols + col];
+        }
         self.cells[row * self.cols + col]
+    }
+
+    /// Rows currently scrolled back (0 = showing the live screen).
+    pub fn view_offset(&self) -> usize {
+        self.view
+    }
+
+    /// Scrolls the view back (`delta` > 0, towards older text) or forward (< 0). Returns true if it moved.
+    pub fn scroll_view(&mut self, delta: isize) -> bool {
+        let new = (self.view as isize + delta).clamp(0, self.history.len() as isize) as usize;
+        if new == self.view {
+            return false;
+        }
+        self.view = new;
+        self.dirty.fill(true);
+        true
+    }
+
+    /// Back to the live screen (new output does this by itself).
+    pub fn reset_view(&mut self) {
+        if self.view != 0 {
+            self.view = 0;
+            self.dirty.fill(true);
+        }
     }
 
     /// The colour new text is written in.
@@ -77,6 +116,11 @@ impl Grid {
 
     /// Scrolls the whole grid up one row (the top row is lost).
     pub fn scroll_up(&mut self) {
+        let top: Vec<Cell> = self.cells[..self.cols].to_vec();
+        if self.history.len() == HISTORY_ROWS {
+            self.history.pop_front();
+        }
+        self.history.push_back(top);
         self.cells.copy_within(self.cols.., 0);
         let last = (self.rows - 1) * self.cols;
         self.cells[last..].fill(BLANK);
@@ -102,6 +146,7 @@ impl Grid {
     /// Writes one character at the cursor. Handles `\n`, `\r`, `\t`,
     /// backspace (moves left, erasing) and wrapping/scrolling.
     pub fn put(&mut self, ch: char) {
+        self.reset_view();
         match ch {
             '\n' => self.newline(),
             '\r' => {
@@ -153,6 +198,7 @@ impl Grid {
 
     /// Clears everything and homes the cursor.
     pub fn clear(&mut self) {
+        self.reset_view();
         self.cells.fill(BLANK);
         self.dirty.fill(true);
         self.cx = 0;
@@ -411,6 +457,22 @@ mod tests {
         assert_eq!(g.take_scrolled(), 1);
         assert_eq!(g.take_scrolled(), 0);
         assert_eq!(g.cursor().1, 1);
+    }
+
+    #[test]
+    fn scrollback_shows_older_rows_and_new_output_snaps_back() {
+        let mut g = Grid::new(6, 2);
+        g.write_str("one\ntwo\nthree\nfour");
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("three".into(), "four".into()));
+        assert!(g.scroll_view(1));
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("two".into(), "three".into()));
+        assert!(g.scroll_view(100), "clamps at the oldest row");
+        assert_eq!((row_text(&g, 0), row_text(&g, 1)), ("one".into(), "two".into()));
+        assert!(!g.scroll_view(1));
+        assert!(g.scroll_view(-1));
+        g.put('x');
+        assert_eq!(g.view_offset(), 0);
+        assert_eq!(row_text(&g, 1), "fourx");
     }
 
     #[test]

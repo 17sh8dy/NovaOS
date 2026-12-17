@@ -134,7 +134,8 @@ pub fn find_capability(d: &PciDevice, id: u8) -> Option<u8> {
 /// and the device would see different data). Returns the Device Control value before, if changed.
 /// A runtime setting: a reset or power cycle restores the firmware's value.
 pub fn disable_no_snoop(d: &PciDevice) -> Option<u16> {
-    const NO_SNOOP: u32 = 1 << 11;
+    // Bit 11 No Snoop, bit 4 Relaxed Ordering (which lets a status write overtake the data it describes).
+    const NO_SNOOP: u32 = (1 << 11) | (1 << 4);
     let cap = find_capability(d, 0x10)?;
     let v = read32(d.bus, d.device, d.function, cap + 8);
     if v & NO_SNOOP == 0 {

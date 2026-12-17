@@ -678,6 +678,10 @@ fn ui_key(input: Input) {
 
 /// The scroll wheel over the Files list moves the selection.
 fn wheel(x: i32, y: i32, amount: i8) {
+    if gui::with(|g| matches!(g.desk.hit(x, y), nova_desktop::Hit::Content(TERMINAL, ..))) == Some(true) {
+        gui::scroll_terminal(amount as isize * -3);
+        return;
+    }
     let over_files = gui::with(|g| matches!(g.desk.hit(x, y), nova_desktop::Hit::Content(FILES, ..))) == Some(true);
     if !over_files {
         return;
@@ -762,6 +766,11 @@ pub fn run(irq_mode: bool) -> ! {
         }
         while let Some(k) = ps2::pop_ui_key() {
             ui_key(k);
+        }
+        let pages = ps2::take_term_scroll();
+        if pages != 0 {
+            let rows = gui::console_size().map_or(10, |(_, r)| r.saturating_sub(1).max(1));
+            gui::scroll_terminal(pages as isize * rows as isize);
         }
 
         let ticks = interrupts::ticks();

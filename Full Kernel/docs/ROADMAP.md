@@ -18,7 +18,7 @@ Each stage ends with something that boots and is checked by `tools\test.ps1`.
 | 11 | Login + desktop polish ✅ | Password lock screen (at boot, Lock, Ctrl+Alt+L, `lock`/`passwd`), salted PBKDF2 records, hover highlights, Alt+Tab, Restart |
 | 12 | Apps + window sizing ✅ | Calculator, Notes, Settings (from scratch); maximise/restore and resize for every window (the Terminal's grid follows); idle auto-lock; the `/system` folder |
 | 13 | Real-hardware USB input ✅ | Keyboard and mouse work on the ASUS PC (the mouse needed its HID report descriptor read: `crates/usb/src/report.rs`) |
-| 14 | Networking (started) | **Done:** virtio-net driver (QEMU), Ethernet/ARP/IPv4/ICMP/UDP, DHCP client, DNS client, `ip`/`ping`/`dns`/`dhcp`. Realtek RTL8168/8111 driver written (not yet tried on the real PC). TCP and a plain-`http` client (`http ADDRESS`, QEMU only). **Next:** confirm Realtek on the ASUS, then TLS |
+| 14 | Networking (started) | **Done:** virtio-net driver (QEMU), Ethernet/ARP/IPv4/ICMP/UDP, DHCP client, DNS client, `ip`/`ping`/`dns`/`dhcp`. Realtek RTL8168/8111 driver: working on the ASUS since 2026-12-16 (DHCP, ping, DNS). TCP, `http` and `https` (TLS 1.3 with certificate checking) confirmed on the real PC with `selftest`. **Next:** USB ports that still fail, then Vexa |
 | 14b | Desktop icons + marquee ✅ | App icons on the wallpaper, rubber-band selection, double-click to open an icon or to maximise a window |
 | 15 | **Integrating Vexa** | See "Vexa on Nova" below |
 
@@ -43,10 +43,10 @@ Later: USB hubs and storage, networking, GPU, real-hardware testing on a USB sti
   four pings to the gateway, a DNS lookup (a clean answer either way), an address that resolves to itself, an unowned
   address reported unreachable after ARP gives up, `dhcp` asked again. Informational: `dns example.com` through the
   host's resolver (it resolved in the first run).
-* Gaps: TCP only makes outgoing connections (no listening, window scaling or real congestion control), no HTTPS (needs TLS), no IPv6, no fragment reassembly, no interrupts (10 ms polling), one card, no
-  loopback, the Realtek driver for the ASUS is not confirmed working. Planned: TLS, then Vexa on Nova.
+* Gaps: TCP only makes outgoing connections (no listening, window scaling or real congestion control), HTTPS is TLS 1.3 only with one cipher and no revocation checking, no IPv6, no fragment reassembly, no interrupts (10 ms polling), one card, no
+  loopback. Planned: Vexa on Nova.
 
-## Realtek RTL8168/8111 driver (not yet tried on real hardware)
+## Realtek RTL8168/8111 driver (working on the ASUS since 2026-12-16)
 
 * **`crates/realtek`** (6 host tests): register offsets, the 16-byte "C+ mode" descriptors (OWN, EOR, FS, LS, length;
   receive status with the CRC taken off, errors and split frames dropped), chip identification from TxConfig (RTL8111H
@@ -63,6 +63,10 @@ Later: USB hubs and storage, networking, GPU, real-hardware testing on a USB sti
   packet-filter reset; `ip` shows the card's own counters, status bits and the last frames in and out.
 * **Second run:** the card sent and received (TOK, ROK) but frames read as zeros: PCIe No Snoop DMA vs the CPU cache.
   Now turned off in the card's PCIe Device Control, plus CLFLUSH around buffers and descriptors.
+* **Third and fourth runs (2026-12-16):** after the memory-below-4-GiB / Relaxed-Ordering / C+ changes half the frames
+  still read empty and the card stopped after one lap of the ring. Resetting and restarting the card with empty rings
+  just before DHCP fixed it: DHCP, ping, DNS, http and https all pass on the ASUS (`selftest`). The root cause is not
+  proven. `nicreset` does the restart by hand; `ip` shows the descriptor and buffer state.
 * **Cannot be tested in QEMU** (QEMU emulates no RTL8168; the virtio tests still pass). Every step logs: `rtl8168: ...
   RTL8168H/8111H (version id 0x541)`, `PHY via OCP: BMCR ..., BMSR ...`, `link up, 1000 Mb/s, full duplex` or `no link
   yet`, then `net: Realtek ... up, MAC ...` and the DHCP lease. A photo of those lines is the bug report.

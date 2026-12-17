@@ -58,6 +58,29 @@ pub struct Rtl8168 {
     tx_queued: u64,
     tx_done: u64,
     rx_frames: u64,
+    rx_phys: u64,
+    tx_phys: u64,
+    /// Physical addresses (rings, first buffers) and the first bytes of recent frames, for `ip`.
+    notes: Vec<String>,
+    heads: Vec<[u8; 16]>,
+    /// Frames whose bytes read as zeros: how many, how many came right after waiting, how many never did.
+    zero_seen: u64,
+    zero_late: u64,
+    zero_never: u64,
+    /// What the descriptor of the first few zero frames said: (length, opts1, opts2, address).
+    zero_info: Vec<(usize, u32, u32, u64)>,
+}
+
+/// A frame the card can reach with 32-bit addresses (nothing here depends on the card's 64-bit mode).
+fn low_frame(skipped: &mut Vec<u64>) -> Option<u64> {
+    for _ in 0..4096 {
+        let f = pmm::alloc_dma_frame(false)?;
+        if f < 1 << 32 {
+            return Some(f);
+        }
+        skipped.push(f);
+    }
+    None
 }
 
 impl Rtl8168 {
@@ -164,7 +187,41 @@ impl Rtl8168 {
         let status = self.r16(rt::INTR_STATUS);
         let mut bits = String::new();
         rt::intr_text(status, &mut bits);
-        alloc::vec![
+        // Did the card write frame bytes anywhere in the receive buffers, even somewhere unexpected?
+        let (mut nonzero, mut buffers) = (0usize, 0usize);
+        for b in &self.rx_bufs {
+            flush(direct() + *b, BUF);
+            // SAFETY: one of our receive buffers (BUF bytes).
+            let s = unsafe { core::slice::from_raw_parts((direct() + *b) as *const u8, BUF) };
+            let n = s.iter().filter(|&&x| x != 0).count();
+            nonzero += n;
+            buffers += (n > 0) as usize;
+        }
+        let mut lines = self.notes.clone();
+        let mut ring = String::from("rx ring opts1:");
+        let mut bufs = String::from("rx buffer bytes:");
+        for i in 0..RING {
+            let d = self.rx_ring + i as u64 * rt::DESC_BYTES;
+            flush(d, rt::DESC_BYTES as usize);
+            // SAFETY: descriptor `i` of our receive ring.
+            let o = unsafe { (d as *const u32).read_volatile() };
+            ring.push_str(&alloc::format!(" {i}:{:x}", o >> 16));
+            // SAFETY: one of our receive buffers.
+            let s = unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, BUF) };
+            bufs.push_str(&alloc::format!(" {i}:{}", s.iter().filter(|&&x| x != 0).count()));
+        }
+        lines.push(String::from("(rx ring opts1 is the top 16 bits: 8xxx = card owns it)"));
+        lines.push(ring);
+        lines.push(bufs);
+        lines.push(alloc::format!("rx buffers: {nonzero} non-zero bytes in {buffers} of {RING} buffers"));
+        lines.push(alloc::format!("zero-header frames: {} seen, {} filled in after waiting, {} stayed zero", self.zero_seen, self.zero_late, self.zero_never));
+        for (len, o1, o2, addr) in &self.zero_info {
+            lines.push(alloc::format!("zero frame: len {len}, opts1 {o1:#010x}, opts2 {o2:#010x}, addr {addr:#x}"));
+        }
+        for h in &self.heads {
+            lines.push(alloc::format!("first rx frames: {}", h.iter().map(|b| alloc::format!("{b:02x}")).collect::<Vec<_>>().join(" ")));
+        }
+        lines.extend(alloc::vec![
             alloc::format!(
                 "card: {} frames queued, {} sent by the card, {} still waiting; {} received, {} receive errors",
                 self.tx_queued,
@@ -180,7 +237,8 @@ impl Rtl8168 {
                 self.r32(rt::RX_CONFIG),
                 self.r32(rt::MISC)
             ),
-        ]
+        ]);
+        lines
     }
 
     pub fn link(&self) -> rt::Link {
@@ -222,6 +280,14 @@ impl Rtl8168 {
             tx_queued: 0,
             tx_done: 0,
             rx_frames: 0,
+            rx_phys: 0,
+            tx_phys: 0,
+            notes: Vec::new(),
+            heads: Vec::new(),
+            zero_seen: 0,
+            zero_late: 0,
+            zero_never: 0,
+            zero_info: Vec::new(),
         };
         let txc = nic.r32(rt::TX_CONFIG);
         if txc == 0xFFFF_FFFF {
@@ -252,70 +318,109 @@ impl Rtl8168 {
         }
 
         // Descriptor rings and buffers.
-        let (rx_ring, tx_ring) = (pmm::alloc_dma_frame(false).ok_or("out of memory")?, pmm::alloc_dma_frame(false).ok_or("out of memory")?);
+        let mut skipped = Vec::new();
+        let (rx_ring, tx_ring) = (low_frame(&mut skipped).ok_or("no memory below 4 GiB")?, low_frame(&mut skipped).ok_or("no memory below 4 GiB")?);
         nic.rx_ring = direct() + rx_ring;
         nic.tx_ring = direct() + tx_ring;
         for bufs in [&mut nic.rx_bufs, &mut nic.tx_bufs] {
             while bufs.len() < RING {
-                let f = pmm::alloc_dma_frame(false).ok_or("out of memory")?;
+                let f = low_frame(&mut skipped).ok_or("no memory below 4 GiB")?;
                 for k in 0..4096 / BUF {
                     bufs.push(f + (k * BUF) as u64);
                 }
             }
             bufs.truncate(RING);
         }
+        for f in skipped.drain(..) {
+            let _ = pmm::free_frame(f);
+        }
+        nic.notes.push(alloc::format!("dma: rx ring {rx_ring:#x}, tx ring {tx_ring:#x}, rx buf0 {:#x}, tx buf0 {:#x}", nic.rx_bufs[0], nic.tx_bufs[0]));
+        nic.rx_phys = rx_ring;
+        nic.tx_phys = tx_ring;
+        nic.configure();
+
+        nic.bring_up_phy();
+        Ok(nic)
+    }
+
+    /// Fills both rings with fresh descriptors and programs the chip (the chip must be reset and idle).
+    fn configure(&mut self) {
+        // Everything the CPU thinks is in the receive buffers is forgotten: the card writes there.
         for i in 0..RING {
-            let d = nic.rx_ring + i as u64 * rt::DESC_BYTES;
+            let d = self.rx_ring + i as u64 * rt::DESC_BYTES;
             // SAFETY: descriptor `i` of our receive ring.
             unsafe {
-                ((d + 8) as *mut u64).write_volatile(nic.rx_bufs[i]);
+                ((d + 8) as *mut u64).write_volatile(self.rx_bufs[i]);
                 ((d + 4) as *mut u32).write_volatile(0);
             }
             fence(Ordering::SeqCst);
             // SAFETY: as above; the ownership bit goes last.
             unsafe { (d as *mut u32).write_volatile(rt::rx_desc(BUF as u32, i == RING - 1)) };
-            let t = nic.tx_ring + i as u64 * rt::DESC_BYTES;
+            let t = self.tx_ring + i as u64 * rt::DESC_BYTES;
             // SAFETY: descriptor `i` of our transmit ring: not the NIC's (no OWN).
             unsafe {
                 (t as *mut u32).write_volatile(if i == RING - 1 { rt::EOR } else { 0 });
                 ((t + 4) as *mut u32).write_volatile(0);
-                ((t + 8) as *mut u64).write_volatile(nic.tx_bufs[i]);
+                ((t + 8) as *mut u64).write_volatile(self.tx_bufs[i]);
             }
             // Nothing of the buffers or descriptors may linger in the cache (a dirty line written
             // back later would overwrite what the card put there).
-            flush(direct() + nic.rx_bufs[i], BUF);
-            flush(direct() + nic.tx_bufs[i], BUF);
+            flush(direct() + self.rx_bufs[i], BUF);
+            flush(direct() + self.tx_bufs[i], BUF);
         }
         fence(Ordering::SeqCst);
-        flush(nic.rx_ring, RING * rt::DESC_BYTES as usize);
-        flush(nic.tx_ring, RING * rt::DESC_BYTES as usize);
+        flush(self.rx_ring, RING * rt::DESC_BYTES as usize);
+        flush(self.tx_ring, RING * rt::DESC_BYTES as usize);
 
         // Configure (config registers unlocked only for this).
-        nic.w8(rt::CFG9346, rt::CFG9346_UNLOCK);
-        nic.w8(rt::MAX_TX_PACKET, 0x3F);
-        nic.w16(rt::RX_MAX_SIZE, BUF as u16);
-        let cplus = nic.r16(rt::CPLUS_CMD) & !(rt::CPLUS_RX_VLAN | rt::CPLUS_RX_CHECKSUM);
-        nic.w16(rt::CPLUS_CMD, cplus);
-        nic.w32(rt::TX_DESC_HI, (tx_ring >> 32) as u32);
-        nic.w32(rt::TX_DESC_LO, tx_ring as u32);
-        nic.w32(rt::RX_DESC_HI, (rx_ring >> 32) as u32);
-        nic.w32(rt::RX_DESC_LO, rx_ring as u32);
-        if nic.new_phy {
-            nic.setup_8168g();
+        self.rx_next = 0;
+        self.tx_next = 0;
+        self.tx_clean = 0;
+        self.w8(rt::CFG9346, rt::CFG9346_UNLOCK);
+        self.w8(rt::MAX_TX_PACKET, 0x3F);
+        self.w16(rt::RX_MAX_SIZE, BUF as u16);
+        let before = self.r16(rt::CPLUS_CMD);
+        let cplus = before & !(rt::CPLUS_RX_VLAN | rt::CPLUS_RX_CHECKSUM | 1 << 4);
+        self.w16(rt::CPLUS_CMD, cplus);
+        self.notes.retain(|n| !n.starts_with("C+ command"));
+        self.notes.push(alloc::format!("C+ command {before:#06x} -> {:#06x}", self.r16(rt::CPLUS_CMD)));
+        self.w32(rt::TX_DESC_HI, (self.tx_phys >> 32) as u32);
+        self.w32(rt::TX_DESC_LO, self.tx_phys as u32);
+        self.w32(rt::RX_DESC_HI, (self.rx_phys >> 32) as u32);
+        self.w32(rt::RX_DESC_LO, self.rx_phys as u32);
+        if self.new_phy {
+            self.setup_8168g();
         }
-        nic.w8(rt::CHIP_CMD, rt::CMD_TX_ENABLE | rt::CMD_RX_ENABLE);
-        nic.w32(rt::RX_CONFIG, rt::rx_config(nic.xid));
-        nic.w32(rt::TX_CONFIG, rt::tx_config(nic.xid));
+        self.w8(rt::CHIP_CMD, rt::CMD_TX_ENABLE | rt::CMD_RX_ENABLE);
+        self.w32(rt::RX_CONFIG, rt::rx_config(self.xid));
+        self.w32(rt::TX_CONFIG, rt::tx_config(self.xid));
         // All multicast groups (IPv4 needs none yet; this keeps the filter simple).
-        nic.w32(rt::MAR0, 0xFFFF_FFFF);
-        nic.w32(rt::MAR0 + 4, 0xFFFF_FFFF);
-        nic.w8(rt::CFG9346, rt::CFG9346_LOCK);
-        let _ = nic.r8(rt::CHIP_CMD); // flush posted writes
-        nic.w16(rt::INTR_STATUS, 0xFFFF); // start the status bits from clean, so `ip` shows what happened since
-        kprintln!("rtl8168: txcfg {:#010x}, rxcfg {:#010x}, cmd {:#04x}", nic.r32(rt::TX_CONFIG), nic.r32(rt::RX_CONFIG), nic.r8(rt::CHIP_CMD));
+        self.w32(rt::MAR0, 0xFFFF_FFFF);
+        self.w32(rt::MAR0 + 4, 0xFFFF_FFFF);
+        self.w8(rt::CFG9346, rt::CFG9346_LOCK);
+        let _ = self.r8(rt::CHIP_CMD); // flush posted writes
+        self.w16(rt::INTR_STATUS, 0xFFFF); // start the status bits from clean, so `ip` shows what happened since
+        kprintln!("rtl8168: txcfg {:#010x}, rxcfg {:#010x}, cmd {:#04x}", self.r32(rt::TX_CONFIG), self.r32(rt::RX_CONFIG), self.r8(rt::CHIP_CMD));
+    }
 
-        nic.bring_up_phy();
-        Ok(nic)
+    /// Resets the chip and starts again from empty rings (what `nicreset` runs). Keeps the memory it has.
+    pub fn reinit(&mut self) -> Result<(), String> {
+        self.w16(rt::INTR_MASK, 0);
+        self.w8(rt::CHIP_CMD, rt::CMD_RESET);
+        if !interrupts::wait_until(100, || self.r8(rt::CHIP_CMD) & rt::CMD_RESET == 0) {
+            return Err(String::from("the chip did not come out of reset"));
+        }
+        self.tx_queued = 0;
+        self.tx_done = 0;
+        self.rx_frames = 0;
+        self.rx_errors = 0;
+        self.zero_seen = 0;
+        self.zero_late = 0;
+        self.zero_never = 0;
+        self.zero_info.clear();
+        self.heads.clear();
+        self.configure();
+        Ok(())
     }
 
     /// Waits for the link; if it stays down, looks at the PHY and wakes it if it was powered down.
@@ -356,20 +461,63 @@ impl Rtl8168 {
                 RxStatus::Pending => return None,
                 RxStatus::Frame(len) if len <= BUF => {
                     self.rx_frames += 1;
-                    // Read what the card wrote to memory, not an old cached copy.
+                    // Let the card's last writes land, then read memory, not an old cached copy.
+                    for _ in 0..20_000 {
+                        core::hint::spin_loop();
+                    }
                     flush(direct() + self.rx_bufs[i], len);
                     // SAFETY: the NIC wrote `len` bytes into buffer `i` (ours, BUF bytes long).
-                    let data = unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, len) }.to_vec();
+                    let mut data = unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, len) }.to_vec();
+                    // A frame whose header reads as zeros: maybe its bytes land after the status does. Look again, a few times.
+                    if data.len() >= 14 && data[..14].iter().all(|&b| b == 0) {
+                        self.zero_seen += 1;
+                        if self.zero_info.len() < 4 {
+                            // SAFETY: descriptor `i` of our receive ring.
+                            let (o2, lo, hi) = unsafe { (((d + 4) as *const u32).read_volatile(), ((d + 8) as *const u32).read_volatile(), ((d + 12) as *const u32).read_volatile()) };
+                            self.zero_info.push((len, opts1, o2, (hi as u64) << 32 | lo as u64));
+                        }
+                        let mut fixed = false;
+                        for attempt in 1..=6u32 {
+                            for _ in 0..(20_000 * attempt * attempt) {
+                                core::hint::spin_loop();
+                            }
+                            flush(direct() + self.rx_bufs[i], len);
+                            // SAFETY: as above.
+                            data = unsafe { core::slice::from_raw_parts((direct() + self.rx_bufs[i]) as *const u8, len) }.to_vec();
+                            if data[..14].iter().any(|&b| b != 0) {
+                                fixed = true;
+                                break;
+                            }
+                        }
+                        if fixed {
+                            self.zero_late += 1;
+                        } else {
+                            self.zero_never += 1;
+                        }
+                    }
                     // Drop the lines we just pulled in, so the next frame is read fresh too.
                     flush(direct() + self.rx_bufs[i], len);
+                    if data.len() >= 14 && data[..14].iter().all(|&b| b == 0) {
+                        self.rx_errors += 1;
+                        None
+                    } else {
+                    if self.heads.len() < 4 {
+                        let mut head = [0u8; 16];
+                        let n = data.len().min(16);
+                        head[..n].copy_from_slice(&data[..n]);
+                        self.heads.push(head);
+                    }
                     Some(data)
+                    }
                 }
                 _ => {
                     self.rx_errors += 1;
                     None
                 }
             };
-            // Hand the buffer back.
+            // Hand the buffer back (flags the card left in the second word are cleared, as Linux does).
+            // SAFETY: as above.
+            unsafe { ((d + 4) as *mut u32).write_volatile(0) };
             fence(Ordering::SeqCst);
             // SAFETY: as above.
             unsafe { (d as *mut u32).write_volatile(rt::rx_desc(BUF as u32, i == RING - 1)) };

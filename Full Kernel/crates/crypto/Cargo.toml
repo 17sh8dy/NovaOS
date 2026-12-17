@@ -1,0 +1,9 @@
+[package]
+name = "nova-crypto"
+description = "The cryptography TLS needs: SHA-2, HKDF, X25519, ChaCha20-Poly1305, RSA and ECDSA signature checks (pure logic)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-auth = { path = "../auth" }

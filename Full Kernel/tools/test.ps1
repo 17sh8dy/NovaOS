@@ -113,7 +113,19 @@ try {
     Step 'NVMe with 4 KiB sectors 1' { python -I tools\boot_test.py --fresh-disk --disk-phase 1 --disk-kind nvme --nvme-block 4096 }
     Step 'NVMe with 4 KiB sectors 2' { python -I tools\boot_test.py --disk-phase 2 --disk-kind nvme --nvme-block 4096 }
     Step 'normal boot + mouse + keyboard/shell + nsh + desktop' { python -I tools\boot_test.py --fresh-disk --mouse --shell --nsh --desktop --user --shot desktop }
-    Step 'network: virtio-net, DHCP, ping, DNS, dhcp again, HTTP over TCP' { python -I tools\boot_test.py --fresh-disk --shell --net --shot net }
+    Step 'TLS: good certificates connect, bad ones are refused (host, OpenSSL)' { python -I tools\test_tls.py }
+    Step 'network: virtio-net, DHCP, ping, DNS, dhcp again, HTTP and HTTPS over TCP' {
+        python -I tools\test_tls.py --pki build\test-tls
+        $env:NOVA_TEST_ROOT = (Resolve-Path build\test-tls\root-ec.der).Path
+        try {
+            & (Join-Path $PSScriptRoot 'build.ps1')
+            python -I tools\boot_test.py --fresh-disk --shell --net --https-pki build\test-tls --shot net
+        }
+        finally {
+            Remove-Item Env:NOVA_TEST_ROOT
+            & (Join-Path $PSScriptRoot 'build.ps1')
+        }
+    }
     Step 'apps: desktop icons, marquee, double-click, Calculator, Notes, Settings, maximise/resize, /system' { python -I tools\boot_test.py --fresh-disk --mouse --apps --shot apps }
     Step 'USB keyboard + mouse, no PS/2 (like a laptop), desktop' { python -I tools\boot_test.py --fresh-disk --no-ps2 --usb --mouse --shell --desktop --user --shot usb }
     Step 'USB at 6G (DMA above 4 GiB)' { python -I tools\boot_test.py --memory 6G --usb --mouse --shell }

@@ -86,7 +86,7 @@ impl Gui {
         let (cw, ch) = cell_size(self.term_scale);
         let (pad, scale) = (self.term_pad, self.term_scale);
         let (cx, cy) = self.grid.cursor();
-        let show_cursor = self.blink_on && self.desk.focused() == Some(TERMINAL);
+        let show_cursor = self.blink_on && self.desk.focused() == Some(TERMINAL) && self.grid.view_offset() == 0;
         let cols = self.grid.cols();
         let Some(canvas) = self.desk.content_mut(TERMINAL) else { return };
         for &row in &dirty {
@@ -322,6 +322,13 @@ pub fn with_console<R>(f: impl FnOnce(&mut Grid) -> R) -> Option<R> {
         g.render_console();
         r
     })
+}
+
+/// Scrolls the Terminal's history by `rows` (positive = towards older text).
+pub fn scroll_terminal(rows: isize) {
+    with_console(|grid| {
+        grid.scroll_view(rows);
+    });
 }
 
 /// Writes text to the console in a colour.

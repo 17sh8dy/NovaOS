@@ -1,6 +1,6 @@
 //! Networking in the kernel: finds the network card, runs the stack
 //! (`crates/net`) on a thread, and implements the shell commands `ip`,
-//! `ping`, `dns`, `dhcp` and `http`.
+//! `ping`, `dns`, `dhcp`, `http` and `https`.
 //!
 //! Cards: virtio-net (QEMU, most hypervisors) and the Realtek RTL8168/8111
 //! family (most desktop boards, the ASUS PC's RTL8111H). Each driver offers
@@ -20,6 +20,7 @@ use nova_net::http::{self, Response};
 use nova_net::stack::{Event, Stack, TcpId};
 use nova_net::tcp::State;
 use nova_net::wire::{self, Ip};
+use nova_tls::{Client, Roots, Secrets};
 
 /// The card the stack uses.
 enum Nic {
@@ -54,6 +55,14 @@ impl Nic {
         match self {
             Nic::Virtio(_) => Vec::new(),
             Nic::Realtek(n) => n.diagnostics(),
+        }
+    }
+
+    /// Resets a Realtek card and starts it again (other cards: nothing).
+    fn reinit(&mut self) -> Result<(), String> {
+        match self {
+            Nic::Virtio(_) => Err(String::from("only the Realtek card can be restarted")),
+            Nic::Realtek(n) => n.reinit(),
         }
     }
 
@@ -186,6 +195,11 @@ pub fn start_service() {
         {
             let mut g = NET.lock();
             if let Some(net) = g.as_mut() {
+                // A Realtek card has been receiving since it was probed, into rings nobody emptied:
+                // start it again from clean rings now that the stack is ready.
+                if net.nic.reinit().is_ok() {
+                    kprintln!("net: network card restarted with empty rings");
+                }
                 let frames = net.stack.start_dhcp(now_ms());
                 transmit(net, frames);
                 kprintln!("net: asking for an address (DHCP)");
@@ -301,6 +315,53 @@ pub fn command(cmd: &str, args: &str, out: &mut dyn FnMut(&str, bool)) {
                 out(&l, false);
             }
         }
+        "selftest" => {
+            // Runs each step through the same code as its own command and reports pass or fail.
+            let router = with_net(|net, _| net.stack.lease().and_then(|l| l.router).map(wire::ip_text)).flatten();
+            let mut steps: Vec<(String, &str, String)> = Vec::new();
+            if router.is_none() {
+                steps.push((String::from("address (DHCP)"), "dhcp", String::new()));
+            }
+            if let Some(r) = &router {
+                steps.push((alloc::format!("ping the router {r}"), "ping", r.clone()));
+            }
+            steps.push((String::from("look up example.com"), "dns", String::from("example.com")));
+            steps.push((String::from("ping 1.1.1.1"), "ping", String::from("1.1.1.1")));
+            steps.push((String::from("http://example.com"), "http", String::from("example.com")));
+            steps.push((String::from("https://example.com (TLS + certificate)"), "https", String::from("example.com")));
+            let (mut passed, total) = (0usize, steps.len());
+            for (label, c, a) in steps {
+                out(&alloc::format!("--- {label}"), false);
+                let mut failed = false;
+                let mut last = String::new();
+                command(c, &a, &mut |text, err| {
+                    failed |= err;
+                    if !text.trim().is_empty() {
+                        last = String::from(text);
+                    }
+                });
+                if failed {
+                    out(&alloc::format!("FAIL: {label}: {last}"), true);
+                } else {
+                    passed += 1;
+                    out(&alloc::format!("PASS: {label}"), false);
+                }
+            }
+            out(&alloc::format!("selftest: {passed} of {total} passed"), passed != total);
+            for l in describe() {
+                if l.starts_with("zero-header") || l.starts_with("card:") || l.starts_with("rx buffers") || l.contains("frames in") {
+                    out(&l, false);
+                }
+            }
+        }
+        "nicreset" => {
+            let r = with_net(|net, _| net.nic.reinit());
+            match r {
+                Some(Ok(())) => out("network card reset and restarted: run 'dhcp', then 'ip'", false),
+                Some(Err(e)) => out(&e, true),
+                None => out("no network card", true),
+            }
+        }
         "dhcp" => {
             if with_net(|net, now| {
                 let frames = net.stack.start_dhcp(now);
@@ -334,7 +395,7 @@ pub fn command(cmd: &str, args: &str, out: &mut dyn FnMut(&str, bool)) {
             }
         }
         "ping" => ping(args, out),
-        "http" => http_command(args, out),
+        "http" | "https" => http_command(cmd, args, out),
         _ => out("unknown network command", true),
     }
 }
@@ -398,52 +459,126 @@ const HTTP_TOTAL_MS: u64 = 60_000;
 /// How much of a text answer is printed.
 const HTTP_LINES: usize = 20;
 
-/// Runs one request over an open connection `id` and reads the answer.
-fn exchange(id: TcpId, request: &[u8]) -> Result<Response, String> {
+/// A certificate authority trusted only by test builds (empty otherwise).
+const TEST_ROOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/test_root.der"));
+
+/// Seconds since 1970 by the PC's clock. A PC set up for Windows keeps local
+/// time there, so this can be some hours out, which certificates (valid for
+/// weeks at least) tolerate except right at their edges.
+fn clock() -> Option<i64> {
+    let t = crate::rtc::now()?;
+    Some(nova_tls::x509::unix_time(t.year.into(), t.month.into(), t.day.into(), t.hour.into(), t.minute.into(), t.second.into()))
+}
+
+/// Unpredictable bytes: the CPU's random generator, whitened, with the cycle counter mixed in.
+fn random() -> Option<[u8; 32]> {
+    let mut hash = nova_crypto::hash::Sha256::new();
+    for _ in 0..8 {
+        hash.update(&nova_x86::rdrand64()?.to_le_bytes());
+        hash.update(&nova_x86::rdtsc().to_le_bytes());
+    }
+    Some(hash.finish())
+}
+
+fn trusted() -> Roots<'static> {
+    let mut roots = Roots::mozilla();
+    if !TEST_ROOT.is_empty() {
+        kprintln!("net: TEST build: also trusting the test certificate authority");
+        roots.add(TEST_ROOT);
+    }
+    roots
+}
+
+/// Runs one request over an open connection `id` and reads the answer. With
+/// `tls`, everything goes through it.
+fn exchange(id: TcpId, request: &[u8], mut tls: Option<Client<'_>>) -> Result<Response, String> {
     let start = now_ms();
-    let (mut sent, mut last_data) = (0, start);
+    let mut last_data = start;
+    // Bytes waiting for TCP to take them.
+    let mut queue: Vec<u8> = if tls.is_none() { request.to_vec() } else { Vec::new() };
+    let mut requested = tls.is_none();
     let mut got: Vec<u8> = Vec::new();
     let mut parsed_len = 0;
     loop {
+        if let Some(t) = tls.as_mut() {
+            queue.extend(t.take_outgoing());
+        }
+        // The network is only locked for this; the cryptography runs outside it.
         let step = with_net(|net, now| {
             let mut frames = Vec::new();
-            if sent < request.len() {
-                sent += net.stack.tcp_send(id, &request[sent..], now, &mut frames);
+            let mut sent = 0;
+            if !queue.is_empty() {
+                sent = net.stack.tcp_send(id, &queue, now, &mut frames);
             }
             let data = net.stack.tcp_recv(id, now, &mut frames);
             transmit(net, frames);
             let c = net.stack.tcp(id)?;
-            Some((data, c.state(), c.peer_closed(), c.error()))
+            Some((sent, data, c.state(), c.peer_closed(), c.error()))
         });
-        let Some(Some((data, state, peer_closed, error))) = step else { return Err(String::from("the connection was lost")) };
-        let now = now_ms();
+        let Some(Some((sent, data, state, peer_closed, error))) = step else { return Err(String::from("the connection was lost")) };
+        queue.drain(..sent);
         if !data.is_empty() {
-            last_data = now;
-            got.extend_from_slice(&data);
+            last_data = now_ms();
         }
+        let tcp_closed = peer_closed || state == State::Closed;
+        // `complete`: nothing more can come, and nobody could have cut it short.
+        let complete = match tls.as_mut() {
+            None => {
+                got.extend_from_slice(&data);
+                tcp_closed
+            }
+            Some(t) => {
+                if !data.is_empty() {
+                    t.receive(&data).map_err(|e| String::from(e.0))?;
+                    got.extend(t.take_plaintext());
+                }
+                if t.is_connected() && !requested {
+                    t.send(request);
+                    requested = true;
+                    continue;
+                }
+                t.peer_closed()
+            }
+        };
         if let Some(why) = error {
             return Err(String::from(why));
         }
-        let closed = peer_closed || state == State::Closed;
-        if got.len() != parsed_len || closed {
+        if got.len() != parsed_len || complete || tcp_closed {
             parsed_len = got.len();
-            if let Some(r) = http::parse_response(&got, closed)? {
+            if let Some(r) = http::parse_response(&got, complete)? {
                 return Ok(r);
+            }
+            if tcp_closed {
+                return Err(String::from("the connection closed before the whole answer arrived"));
             }
         }
         // Headers and chunk framing on top of the largest body.
         if got.len() > 2 * http::MAX_BODY {
             return Err(String::from("the answer is too large"));
         }
+        let now = now_ms();
         if now - last_data > HTTP_IDLE_MS || now - start > HTTP_TOTAL_MS {
             return Err(String::from("timed out waiting for the answer"));
         }
-        sched::sleep_ms(10);
+        if data.is_empty() {
+            sched::sleep_ms(10);
+        }
     }
 }
 
-/// Fetches one `http://` address.
+/// Fetches one `http://` or `https://` address.
 fn fetch(url: &http::Url) -> Result<Response, String> {
+    // Get everything TLS needs before touching the network.
+    let secure = match url.secure {
+        false => None,
+        true => {
+            let now = clock().ok_or_else(|| String::from("cannot read the clock, so certificates cannot be checked"))?;
+            let (Some(random_bytes), Some(session_id), Some(key)) = (random(), random(), random()) else {
+                return Err(String::from("this CPU has no random number generator (RDRAND), so https is not safe here"));
+            };
+            Some((now, Secrets { random: random_bytes, session_id, key }, trusted()))
+        }
+    };
     let ip = resolve(&url.host)?;
     let id = with_net(|net, now| {
         let mut frames = Vec::new();
@@ -454,7 +589,11 @@ fn fetch(url: &http::Url) -> Result<Response, String> {
     .flatten()
     .ok_or_else(|| String::from("cannot connect (no address yet?)"))?;
     // The stack gives up on its own if nobody answers.
-    let result = exchange(id, &http::build_get(url));
+    let request = http::build_get(url);
+    let result = match secure {
+        None => exchange(id, &request, None),
+        Some((now, secrets, roots)) => exchange(id, &request, Some(Client::new(&url.host, &roots, now, secrets))),
+    };
     with_net(|net, now| {
         let mut frames = Vec::new();
         net.stack.tcp_release(id, now, &mut frames);
@@ -468,15 +607,17 @@ fn clean(text: &str) -> String {
     text.chars().take(200).map(|c| if c == '\t' { ' ' } else if (' '..='~').contains(&c) { c } else { '.' }).collect()
 }
 
-fn http_command(args: &str, out: &mut dyn FnMut(&str, bool)) {
+fn http_command(cmd: &str, args: &str, out: &mut dyn FnMut(&str, bool)) {
     let Some(address) = args.split_whitespace().next() else {
-        out("usage: http ADDRESS (for example http example.com)", true);
+        out("usage: http ADDRESS or https ADDRESS (for example https example.com)", true);
         return;
     };
-    let response = match http::parse_url(address).map_err(String::from).and_then(|u| fetch(&u)) {
+    // "https example.com" means "http https://example.com".
+    let address = if cmd == "https" && !address.contains("://") { alloc::format!("https://{address}") } else { String::from(address) };
+    let response = match http::parse_url(&address).map_err(String::from).and_then(|u| fetch(&u)) {
         Ok(r) => r,
         Err(e) => {
-            out(&alloc::format!("http: {e}"), true);
+            out(&alloc::format!("{cmd}: {e}"), true);
             return;
         }
     };

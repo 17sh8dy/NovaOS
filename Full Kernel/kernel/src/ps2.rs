@@ -93,6 +93,13 @@ static KEYS: SpinLock<KeyQueue> = SpinLock::new(KeyQueue { buf: [None; 64], head
 static UI_KEYS: SpinLock<KeyQueue> = SpinLock::new(KeyQueue { buf: [None; 64], head: 0, len: 0 });
 /// Whether typing goes to the shell (the Terminal window is focused) or to the desktop.
 static TERMINAL_FOCUS: AtomicBool = AtomicBool::new(true);
+/// Pages the Terminal should scroll back (+) or forward (-), asked for by Shift+PageUp/PageDown.
+static TERM_SCROLL: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Takes the pending Terminal scroll request (pages; positive = back).
+pub fn take_term_scroll() -> i32 {
+    TERM_SCROLL.swap(0, Ordering::SeqCst)
+}
 /// Timer tick of the last key or mouse event (for locking after idle).
 static LAST_INPUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -167,6 +174,21 @@ fn desktop_shortcut(i: &Input) -> bool {
 /// Queues a key for whoever has the focus. Returns true if it went to the shell.
 fn push_key(input: Input) -> bool {
     touched();
+    // Shift+PageUp / Shift+PageDown scroll the Terminal's history; the shell never sees them.
+    if TERMINAL_FOCUS.load(Ordering::SeqCst) && input.shift {
+        use nova_kbd::{Action, Key};
+        match input.action {
+            Action::Key(Key::PageUp) => {
+                TERM_SCROLL.fetch_add(1, Ordering::SeqCst);
+                return false;
+            }
+            Action::Key(Key::PageDown) => {
+                TERM_SCROLL.fetch_sub(1, Ordering::SeqCst);
+                return false;
+            }
+            _ => {}
+        }
+    }
     if TERMINAL_FOCUS.load(Ordering::SeqCst) && !desktop_shortcut(&input) {
         KEYS.with(|k| k.push(input));
         true

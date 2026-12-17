@@ -114,6 +114,8 @@ def base_args(qemu: Path, memory: str = "256M", cpus: int | None = None, usb: bo
         "-no-reboot",
     ]
     if net:
+        # https needs the CPU's random generator, which QEMU's default CPU model lacks.
+        args += ["-cpu", "qemu64,+rdrand"]
         # QEMU's user-mode network: DHCP server and gateway 10.0.2.2, DNS 10.0.2.3; the guest is 10.0.2.15.
         # The virtio-net card is modern-only (virtio 1.0), which is what the kernel's driver speaks.
         args += ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,disable-legacy=on,mac=52:54:00:12:34:56"]
