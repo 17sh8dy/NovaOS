@@ -358,7 +358,7 @@ impl Desktop {
     fn clock_rect(&self) -> Rect {
         let u = self.m.u;
         let bar = self.taskbar();
-        let text = alloc::format!("{}    {}", self.note, self.clock);
+        let text = if self.note.is_empty() { self.clock.clone() } else { alloc::format!("{}    {}", self.note, self.clock) };
         let tw = text_width(&text, self.m.text) + 16 * u;
         Rect::new(self.w - tw - 4 * u, bar.y, tw + 4 * u, bar.h)
     }
@@ -466,7 +466,7 @@ impl Desktop {
 
     /// Width and height of one icon cell.
     fn icon_cell(&self) -> (i32, i32) {
-        (150 * self.m.u, 84 * self.m.u)
+        (172 * self.m.u, 84 * self.m.u)
     }
 
     /// Where icon number `i` is (the whole cell: badge and label).

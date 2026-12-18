@@ -101,6 +101,11 @@ boot log and the crash screen keep the plain 5x7 font so they work even if the d
 **12-hour / 24-hour clock** choice (taskbar and lock screen). The Terminal **scrolls back** (mouse wheel, or
 Shift+PageUp / Shift+PageDown).
 
+**Files: history and a Recycle Bin — done.** Files has back / forward / up buttons (and Alt+Left, Alt+Right).
+Delete moves a file or folder to the **Recycle Bin** (`/trash`) instead of erasing it; the Recycle Bin icon on the
+desktop opens it, R or Restore puts an item back where it came from, and Empty bin deletes for good. (The shell's
+`rm` still deletes for good.)
+
 **USB, a little tougher.** A USB device that fails to answer while it is being set up is retried (with a forced
 port reset) before Nova gives up on it, which rescued several ports on the ASUS. Still open: some ports on the
 second controller.

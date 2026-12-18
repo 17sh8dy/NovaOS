@@ -38,6 +38,8 @@ pub const SYSTEM: u32 = 3;
 pub const NOTES: u32 = 4;
 pub const CALC: u32 = 5;
 pub const SETTINGS: u32 = 6;
+/// The Recycle Bin icon: opens Files on /trash (it has no window of its own).
+pub const BIN: u32 = 7;
 /// Launcher entries that are actions, not windows.
 pub const LOCK: u32 = 100;
 pub const PASSWORD: u32 = 101;
@@ -185,7 +187,7 @@ impl Gui {
 
 /// Builds the desktop: wallpaper, the Terminal window (focused), and the
 /// Files and System windows (closed until opened from the launcher).
-pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, cpus: usize) {
+pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
     // The desktop uses the smooth font; its sizes (title bars, the Terminal grid) are worked out from it below.
     nova_gfx::set_smooth(true);
     let (w, h) = (screen.width(), screen.height());
@@ -219,7 +221,7 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, cpus: usize) {
     let cols = ((w as i32 * 64 / 100) / cw).max(40) as usize;
     let rows = ((work.h * 68 / 100) / ch).max(12) as usize;
     // Right of the desktop icons.
-    let (tx, ty) = (160 * u, 28 * u);
+    let (tx, ty) = (184 * u, 28 * u);
     desk.add_window(TERMINAL, "Terminal", (cols * cw as usize + 2 * pad as usize, rows * ch as usize + 2 * pad as usize), (tx, ty), PANEL);
     for id in [TERMINAL, FILES, SYSTEM, NOTES, CALC, SETTINGS] {
         desk.set_resizable(id, true);
@@ -231,6 +233,7 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, cpus: usize) {
         (CALC, String::from("Calculator")),
         (SETTINGS, String::from("Settings")),
         (SYSTEM, String::from("System")),
+        (BIN, String::from("Recycle Bin")),
     ]);
     desk.set_menu(alloc::vec![
         (String::from("Terminal"), TERMINAL),
@@ -242,7 +245,6 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, cpus: usize) {
         (String::from("Lock"), LOCK),
         (String::from("Restart"), RESTART),
     ]);
-    desk.set_note(&alloc::format!("{cpus} CPU(s)"));
 
     let boot_lines = alloc::vec![
         (String::from("Screen"), alloc::format!("{}x{}", info.framebuffer.width, info.framebuffer.height)),
@@ -371,11 +373,6 @@ pub fn mouse(ev: MouseEvent) -> Option<(Change, i32, i32, Vec<Event>)> {
 /// The clock at the right of the taskbar.
 pub fn set_clock(text: &str) {
     with(|g| g.desk.set_clock(text));
-}
-
-/// Updates the CPU count shown in the taskbar.
-pub fn set_cpus(n: usize) {
-    with(|g| g.desk.set_note(&alloc::format!("{n} CPU(s)")));
 }
 
 /// Toggles the text cursor's blink phase and repaints its row.

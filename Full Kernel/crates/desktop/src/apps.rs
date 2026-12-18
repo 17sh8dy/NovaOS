@@ -32,6 +32,29 @@ pub enum Nav {
     Open,
     /// Backspace: the parent folder.
     Back,
+    /// Alt+Left / Alt+Right: the folder visited before / after this one.
+    HistBack,
+    HistForward,
+    /// Delete: move the selection to the Recycle Bin.
+    Delete,
+    /// R in the Recycle Bin: put the selection back where it came from.
+    Restore,
+}
+
+/// The Recycle Bin folder.
+pub const TRASH: &str = "/trash";
+/// Bookkeeping file inside the bin (where each item came from); the Files list hides it.
+pub const TRASH_INDEX: &str = ".index";
+
+/// The header's buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Btn {
+    Back,
+    Forward,
+    Up,
+    Delete,
+    Restore,
+    Empty,
 }
 
 /// Data the Files view wants the kernel to fetch.
@@ -39,6 +62,12 @@ pub enum Nav {
 pub enum Request {
     /// List this folder, then call [`FilesView::set_listing`].
     List(String),
+    /// Move this file or folder to the Recycle Bin.
+    Trash(String),
+    /// Put this item of the bin back where it came from.
+    Restore(String),
+    /// Delete everything in the bin for good.
+    EmptyTrash,
     /// Read the start of this file, then call [`FilesView::set_preview`].
     Preview(String),
 }
@@ -73,6 +102,11 @@ pub struct FilesView {
     error: Option<String>,
     preview_name: String,
     preview: Vec<String>,
+    /// Folders visited before this one (most recent last) and the ones undone by going back.
+    back: Vec<String>,
+    forward: Vec<String>,
+    /// The next listing comes from the back/forward buttons: do not record it as a new step.
+    jumping: bool,
     scale: i32,
     u: i32,
 }
@@ -82,7 +116,7 @@ pub const PREVIEW_BYTES: usize = 4096;
 
 impl FilesView {
     pub fn new(scale: i32, u: i32) -> Self {
-        Self { path: String::from("/"), entries: Vec::new(), selected: 0, scroll: 0, error: None, preview_name: String::new(), preview: Vec::new(), scale, u }
+        Self { path: String::from("/"), entries: Vec::new(), selected: 0, scroll: 0, error: None, preview_name: String::new(), preview: Vec::new(), back: Vec::new(), forward: Vec::new(), jumping: false, scale, u }
     }
 
     fn row_h(&self) -> i32 {
@@ -118,6 +152,15 @@ impl FilesView {
     /// The folder's contents (or why it could not be read). Folders first, then files, by name;
     /// `..` on top unless this is `/`.
     pub fn set_listing(&mut self, path: &str, listing: Result<Vec<Entry>, String>) {
+        if self.jumping {
+            self.jumping = false;
+        } else if path != self.path {
+            self.back.push(core::mem::take(&mut self.path));
+            self.forward.clear();
+            if self.back.len() > 100 {
+                self.back.remove(0);
+            }
+        }
         self.path = String::from(path);
         self.selected = 0;
         self.scroll = 0;
@@ -129,6 +172,9 @@ impl FilesView {
         }
         match listing {
             Ok(mut list) => {
+                if path == TRASH {
+                    list.retain(|e| e.name != TRASH_INDEX);
+                }
                 list.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
                 self.entries.extend(list);
                 self.error = None;
@@ -152,6 +198,101 @@ impl FilesView {
         if self.preview.is_empty() {
             self.preview.push(String::from("(empty file)"));
         }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// The folder before this one in the visit history.
+    fn go_back(&mut self) -> Option<Request> {
+        let p = self.back.pop()?;
+        self.forward.push(self.path.clone());
+        self.jumping = true;
+        Some(Request::List(p))
+    }
+
+    fn go_forward(&mut self) -> Option<Request> {
+        let p = self.forward.pop()?;
+        self.back.push(self.path.clone());
+        self.jumping = true;
+        Some(Request::List(p))
+    }
+
+    fn in_trash(&self) -> bool {
+        self.path == TRASH
+    }
+
+    /// The real (not `..`) selected entry's full path.
+    fn selected_path(&self) -> Option<String> {
+        let e = self.entries.get(self.selected).filter(|e| e.name != "..")?;
+        Some(join(&self.path, &e.name))
+    }
+
+    fn delete_selected(&mut self) -> Option<Request> {
+        if self.in_trash() {
+            return None;
+        }
+        self.selected_path().map(Request::Trash)
+    }
+
+    fn restore_selected(&mut self) -> Option<Request> {
+        if !self.in_trash() {
+            return None;
+        }
+        let e = self.entries.get(self.selected).filter(|e| e.name != "..")?;
+        Some(Request::Restore(e.name.clone()))
+    }
+
+    fn buttons(&self, w: i32) -> Vec<(Btn, Rect, &'static str)> {
+        let (u, s) = (self.u, self.scale);
+        let hdr = self.header(w);
+        let (y, h) = (hdr.y + 4 * u, hdr.h - 8 * u);
+        let mut out = Vec::new();
+        let mut x = 6 * u;
+        for (b, label) in [(Btn::Back, "<"), (Btn::Forward, ">"), (Btn::Up, "Up")] {
+            let bw = text_width(label, s) + 18 * u;
+            out.push((b, Rect::new(x, y, bw, h), label));
+            x += bw + 4 * u;
+        }
+        let mut right = w - 6 * u;
+        let set: &[(Btn, &'static str)] = if self.in_trash() { &[(Btn::Empty, "Empty bin"), (Btn::Restore, "Restore")] } else { &[(Btn::Delete, "Delete")] };
+        for &(b, label) in set {
+            let bw = text_width(label, s) + 18 * u;
+            right -= bw;
+            out.push((b, Rect::new(right, y, bw, h), label));
+            right -= 4 * u;
+        }
+        out
+    }
+
+    fn press(&mut self, b: Btn) -> Option<Request> {
+        match b {
+            Btn::Back => self.go_back(),
+            Btn::Forward => self.go_forward(),
+            Btn::Up if self.path != "/" => Some(Request::List(parent(&self.path))),
+            Btn::Up => None,
+            Btn::Delete => self.delete_selected(),
+            Btn::Restore => self.restore_selected(),
+            Btn::Empty => Some(Request::EmptyTrash),
+        }
+    }
+
+    /// Centre of a header button, for tests and logs: "back", "forward", "up", "delete", "restore", "empty".
+    pub fn button_center(&self, name: &str, w: i32) -> Option<(i32, i32)> {
+        let want = match name {
+            "back" => Btn::Back,
+            "forward" => Btn::Forward,
+            "up" => Btn::Up,
+            "delete" => Btn::Delete,
+            "restore" => Btn::Restore,
+            _ => Btn::Empty,
+        };
+        self.buttons(w).into_iter().find(|(b, ..)| *b == want).map(|(_, r, _)| (r.x + r.w / 2, r.y + r.h / 2))
     }
 
     fn select(&mut self, i: usize, h: i32) -> Option<Request> {
@@ -190,6 +331,10 @@ impl FilesView {
     /// A click at (x, y) in a `w` x `h` content area: selects a row; clicking
     /// the selected row again opens it.
     pub fn click(&mut self, x: i32, y: i32, w: i32, h: i32) -> Option<Request> {
+        if self.header(w).contains(x, y) {
+            let hit = self.buttons(w).into_iter().find(|(_, r, _)| r.contains(x, y)).map(|(b, ..)| b)?;
+            return self.press(hit);
+        }
         let l = self.list_area(w, h);
         if !l.contains(x, y) {
             return None;
@@ -218,6 +363,10 @@ impl FilesView {
             Nav::Open => self.open(),
             Nav::Back if self.path != "/" => Some(Request::List(parent(&self.path))),
             Nav::Back => None,
+            Nav::HistBack => self.go_back(),
+            Nav::HistForward => self.go_forward(),
+            Nav::Delete => self.delete_selected(),
+            Nav::Restore => self.restore_selected(),
         }
     }
 
@@ -236,7 +385,23 @@ impl FilesView {
         let hdr = self.header(w);
         c.fill(hdr, HEADER);
         let ty = |r: Rect| r.y + (r.h - text_height(s)) / 2 + u;
-        c.text(10 * u, ty(hdr), s, ACCENT, &fit(&self.path, s, w - 20 * u), hdr);
+        let buttons = self.buttons(w);
+        for (b, r, label) in &buttons {
+            let enabled = match b {
+                Btn::Back => self.can_go_back(),
+                Btn::Forward => self.can_go_forward(),
+                Btn::Up => self.path != "/",
+                Btn::Delete | Btn::Restore => self.entries.get(self.selected).is_some_and(|e| e.name != ".."),
+                Btn::Empty => self.entries.iter().any(|e| e.name != ".."),
+            };
+            c.fill_round(*r, 4 * u, if enabled { mix(HEADER, INK, 18) } else { mix(HEADER, INK, 7) }, hdr);
+            let tx = r.x + (r.w - text_width(label, s)) / 2;
+            c.text(tx, ty(*r), s, if enabled { INK } else { DIM }, label, hdr);
+        }
+        let left = buttons.iter().filter(|(b, ..)| matches!(b, Btn::Back | Btn::Forward | Btn::Up)).map(|(_, r, _)| r.right()).max().unwrap_or(0) + 10 * u;
+        let right = buttons.iter().filter(|(b, ..)| !matches!(b, Btn::Back | Btn::Forward | Btn::Up)).map(|(_, r, _)| r.x).min().unwrap_or(w) - 10 * u;
+        let title = if self.in_trash() { String::from("Recycle Bin") } else { self.path.clone() };
+        c.text(left, ty(hdr), s, ACCENT, &fit(&title, s, (right - left).max(0)), hdr);
 
         let l = self.list_area(w, h);
         let rh = self.row_h();
@@ -290,7 +455,11 @@ impl FilesView {
         let foot = Rect::new(0, h - rh, w, rh);
         c.fill(foot, HEADER);
         let items = self.entries.iter().filter(|e| e.name != "..").count();
-        let help = alloc::format!("{items} item(s)   Enter open   Backspace up");
+        let help = if self.in_trash() {
+            alloc::format!("{items} item(s)   R restore")
+        } else {
+            alloc::format!("{items} item(s)   Enter open   Del bin")
+        };
         c.text(10 * u, ty(foot), s, DIM, &fit(&help, s, w - 20 * u), foot);
     }
 }
@@ -328,6 +497,55 @@ mod tests {
         let mut v = FilesView::new(2, 1);
         v.set_listing("/docs", Ok(vec![e("b.txt", false, 5), e("sub", true, 0), e("a.txt", false, 20000)]));
         v
+    }
+
+    #[test]
+    fn back_and_forward_follow_the_visited_folders() {
+        let mut v = FilesView::new(2, 1);
+        v.set_listing("/", Ok(Vec::new()));
+        assert!(!v.can_go_back() && !v.can_go_forward());
+        v.set_listing("/docs", Ok(alloc::vec![e("a", true, 0)]));
+        v.set_listing("/docs/a", Ok(Vec::new()));
+        assert!(v.can_go_back());
+        assert_eq!(v.key(Nav::HistBack, 300), Some(Request::List(String::from("/docs"))));
+        v.set_listing("/docs", Ok(Vec::new()));
+        assert!(v.can_go_forward(), "going back keeps the way forward");
+        assert_eq!(v.key(Nav::HistForward, 300), Some(Request::List(String::from("/docs/a"))));
+        v.set_listing("/docs/a", Ok(Vec::new()));
+        assert!(!v.can_go_forward());
+        // Back twice reaches the first folder, then there is nothing more.
+        v.key(Nav::HistBack, 300);
+        v.set_listing("/docs", Ok(Vec::new()));
+        v.key(Nav::HistBack, 300);
+        v.set_listing("/", Ok(Vec::new()));
+        assert_eq!(v.key(Nav::HistBack, 300), None);
+        // A new folder after going back forgets the forward steps.
+        v.set_listing("/bin", Ok(Vec::new()));
+        assert!(!v.can_go_forward());
+        // Refreshing the same folder is not a step.
+        let n = v.back.len();
+        v.set_listing("/bin", Ok(Vec::new()));
+        assert_eq!(v.back.len(), n);
+    }
+
+    #[test]
+    fn delete_and_restore_make_requests() {
+        let mut v = FilesView::new(2, 1);
+        v.set_listing("/docs", Ok(alloc::vec![e("a.txt", false, 3)]));
+        v.key(Nav::Down, 300);
+        assert_eq!(v.key(Nav::Delete, 300), Some(Request::Trash(String::from("/docs/a.txt"))));
+        assert_eq!(v.key(Nav::Restore, 300), None, "restore only works in the bin");
+        let (x, y) = v.button_center("delete", 600).unwrap();
+        assert_eq!(v.click(x, y, 600, 300), Some(Request::Trash(String::from("/docs/a.txt"))));
+        v.set_listing(TRASH, Ok(alloc::vec![e("a.txt", false, 3), e(TRASH_INDEX, false, 9)]));
+        assert_eq!(v.entries().len(), 2, "the index file is hidden (.. and a.txt)");
+        v.key(Nav::Down, 300);
+        assert_eq!(v.key(Nav::Delete, 300), None, "nothing is deleted from inside the bin");
+        assert_eq!(v.key(Nav::Restore, 300), Some(Request::Restore(String::from("a.txt"))));
+        let (x, y) = v.button_center("empty", 600).unwrap();
+        assert_eq!(v.click(x, y, 600, 300), Some(Request::EmptyTrash));
+        let mut c = Canvas::new(600, 300, 0);
+        v.render(&mut c);
     }
 
     #[test]

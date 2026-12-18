@@ -11,7 +11,7 @@
 //! their title bars and buttons, menu entries, and what each click did.
 
 use crate::files::VFS;
-use crate::gui::{self, CALC, FILES, LOCK, NOTES, PASSWORD, RESTART, SETTINGS, SYSTEM, TERMINAL};
+use crate::gui::{self, BIN, CALC, FILES, LOCK, NOTES, PASSWORD, RESTART, SETTINGS, SYSTEM, TERMINAL};
 use crate::{auth, cpu, files, heap, interrupts, kprintln, pmm, process, ps2, rtc, sched, xhci};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -20,7 +20,7 @@ use nova_desktop::lock::{LockKey, Mode, Outcome};
 use nova_desktop::notes::NotesReq;
 use nova_desktop::settings::SettingsOut;
 use nova_desktop::ui::KeyIn;
-use nova_desktop::apps::{Entry, Nav, PREVIEW_BYTES, Request, join};
+use nova_desktop::apps::{Entry, Nav, PREVIEW_BYTES, Request, TRASH, join};
 use nova_fs::NodeKind;
 use nova_gfx::Rect;
 use nova_kbd::{Action, Input, Key};
@@ -31,6 +31,7 @@ fn name(id: u32) -> &'static str {
         TERMINAL => "Terminal",
         FILES => "Files",
         SYSTEM => "System",
+        BIN => "Recycle Bin",
         NOTES => "Notes",
         CALC => "Calculator",
         SETTINGS => "Settings",
@@ -80,7 +81,11 @@ fn log_geometry(id: u32, what: &str) {
 /// Reads a folder for the Files window.
 fn list(path: &str) -> Result<Vec<Entry>, String> {
     let mut vfs = VFS.lock();
-    let entries = vfs.readdir(path).map_err(|e| alloc::format!("{e}"))?;
+    let entries = match vfs.readdir(path) {
+        // The bin does not exist until something is put in it.
+        Err(nova_fs::FsError::NotFound) if path == TRASH => Vec::new(),
+        r => r.map_err(|e| alloc::format!("{e}"))?,
+    };
     Ok(entries
         .into_iter()
         .map(|e| {
@@ -101,6 +106,22 @@ fn head(path: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Lists the folder Files is showing again (after a delete or restore). An error is shown in place of the list.
+fn refresh_files(error: Option<String>) {
+    let path = gui::with(|g| g.files.path.clone()).unwrap_or_else(|| String::from("/"));
+    let listing = match error {
+        Some(e) => list(&path).and(Err(e)),
+        None => list(&path),
+    };
+    if let Ok(l) = &listing {
+        kprintln!("files: {path} ({} entries)", l.len());
+    }
+    gui::with(|g| {
+        g.files.set_listing(&path, listing);
+        g.render_files();
+    });
+}
+
 /// Does what the Files view asked for and shows the answer.
 fn fulfil(req: Option<Request>) {
     match req {
@@ -114,6 +135,30 @@ fn fulfil(req: Option<Request>) {
                 g.files.set_listing(&path, listing);
                 g.render_files();
             });
+        }
+        Some(Request::Trash(path)) => {
+            let r = nova_fs::trash::trash(&mut VFS.lock(), &path);
+            match &r {
+                Ok(name) => kprintln!("files: moved {path} to the Recycle Bin as {name}"),
+                Err(e) => kprintln!("files: cannot delete {path}: {e}"),
+            }
+            refresh_files(r.err());
+        }
+        Some(Request::Restore(name)) => {
+            let r = nova_fs::trash::restore(&mut VFS.lock(), &name);
+            match &r {
+                Ok(to) => kprintln!("files: restored {name} to {to}"),
+                Err(e) => kprintln!("files: cannot restore {name}: {e}"),
+            }
+            refresh_files(r.err());
+        }
+        Some(Request::EmptyTrash) => {
+            let r = nova_fs::trash::empty(&mut VFS.lock());
+            match &r {
+                Ok(n) => kprintln!("files: emptied the Recycle Bin ({n} items)"),
+                Err(e) => kprintln!("files: cannot empty the Recycle Bin: {e}"),
+            }
+            refresh_files(r.err());
         }
         Some(Request::Preview(path)) => {
             let data = head(&path);
@@ -318,6 +363,13 @@ fn refresh_system() {
 }
 
 fn open_app(id: u32) {
+    if id == BIN {
+        gui::with(|g| g.show(FILES));
+        log_geometry(FILES, "opened");
+        fulfil(Some(Request::List(String::from(TRASH))));
+        log_controls(FILES);
+        return;
+    }
     gui::with(|g| g.show(id));
     log_geometry(id, "opened");
     match id {
@@ -344,6 +396,10 @@ fn log_controls(id: u32) {
             CALC => {
                 let parts: Vec<String> = ["7", "8", "+", "=", "C"].iter().filter_map(|l| g.calc.button_center(l, w, h).map(|p| alloc::format!("{l} at {}", at(p)))).collect();
                 Some(alloc::format!("calc: buttons: {}", parts.join(", ")))
+            }
+            FILES => {
+                let parts: Vec<String> = ["back", "forward", "up", "delete", "restore", "empty"].iter().filter_map(|n| g.files.button_center(n, w).map(|p| alloc::format!("{n} at {}", at(p)))).collect();
+                Some(alloc::format!("files: buttons: {}", parts.join(", ")))
             }
             SETTINGS => Some(alloc::format!(
                 "settings: controls: wallpaper next at {}, lock next at {}, password at {}, clock next at {}",
@@ -669,6 +725,10 @@ fn ui_key(input: Input) {
         _ => return,
     }
     let nav = match input.action {
+        Action::Key(Key::Left) if input.alt => Nav::HistBack,
+        Action::Key(Key::Right) if input.alt => Nav::HistForward,
+        Action::Key(Key::Delete) => Nav::Delete,
+        Action::Char('r') | Action::Char('R') if !input.ctrl && !input.alt => Nav::Restore,
         Action::Key(Key::Up) => Nav::Up,
         Action::Key(Key::Down) => Nav::Down,
         Action::Key(Key::Home) => Nav::Home,

@@ -335,7 +335,6 @@ fn kmain(boot_copy: &'static BootInfo) -> ! {
         }
 
         if have_gui {
-            gui::set_cpus(cpu::online_count());
             if keyboard || usb_input {
                 if sched::spawn("terminal", shell::terminal).is_none() {
                     kprintln!("shell: could not start");

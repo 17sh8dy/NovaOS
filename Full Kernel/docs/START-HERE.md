@@ -60,6 +60,18 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
   descriptors around every transfer. Also seen that boot: `usb: port 14: Evaluate Context failed` (the Razer mouse;
   worked on earlier boots): intermittent, not investigated yet.
 
+## 2026-12-16: modern look, smooth font, Recycle Bin (QEMU + ASUS for the look)
+
+* Rounded windows/shadows/gradient title bars, rounded icon highlight, 12/24-hour Clock row in Settings
+  (`clock = 24h|12h` in `/system/settings`), anti-aliased DejaVu Sans Mono for the desktop and Terminal
+  (`crates/gfx/smooth_font.bin`, made by `tools/make_font.py`, licence in `crates/gfx/NOTICE-FONT.txt`;
+  the boot log and crash screen keep the old 5x7 font). Seen working on the ASUS.
+* Files: `<` `>` `Up` buttons plus Alt+Left/Alt+Right (visit history), Delete moves to the **Recycle Bin**
+  (`/trash`, `crates/fs/src/trash.rs`, index file `.index` remembers where items came from), R / Restore puts them back,
+  Empty bin deletes for good. The Recycle Bin desktop icon opens Files on `/trash`. The shell's `rm` still deletes
+  for good. The CPU count left the taskbar (it is in the System window).
+* Not yet tried on the ASUS: the Files buttons and the Recycle Bin.
+
 ## 2026-11-24: Realtek RTL8168/8111 driver (written, NOT yet tried on the ASUS)
 
 * `crates/realtek` + `kernel/src/rtl8168.rs` (see `docs/ROADMAP.md`, "Realtek RTL8168/8111 driver"). QEMU cannot

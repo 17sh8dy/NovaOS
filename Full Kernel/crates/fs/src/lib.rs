@@ -25,6 +25,7 @@ use core::fmt;
 pub mod novafs;
 pub mod path;
 pub mod tmpfs;
+pub mod trash;
 pub mod vfs;
 
 /// Size of a file system block, and of the unit [`BlockDevice`] transfers.

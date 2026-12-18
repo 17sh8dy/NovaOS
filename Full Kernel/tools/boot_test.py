@@ -1160,6 +1160,41 @@ def desktop_test(qmp, serial) -> str | None:
         if "con: leaked" in log():
             return "typing into the Files window reached the shell"
 
+        # Back / forward buttons, then Delete -> Recycle Bin -> Restore.
+        m = re.search(r"files: buttons: back at \((\d+), (\d+)\), forward at \((\d+), (\d+)\), up at \((\d+), (\d+)\), delete at", log())
+        if not m:
+            return "Files did not log its header buttons"
+        back_b, fwd_b, up_b = (int(m[1]), int(m[2])), (int(m[3]), int(m[4])), (int(m[5]), int(m[6]))
+        before = count(r"files: / \(")
+        click(*back_b)
+        if wait_new(r"files: / \(\d+ entries\)", before, 5) is None:
+            return "the Back button did not return to the folder visited before"
+        before = count(r"files: /docs \(")
+        click(*fwd_b)
+        if wait_new(r"files: /docs \(\d+ entries\)", before, 5) is None:
+            return "the Forward button did not go to /docs again"
+        press(qmp, "down")
+        if not wait_for(r"files: preview /docs/hello.txt"):
+            return "selecting hello.txt after Forward did not preview it"
+        press(qmp, "delete")
+        if not wait_for(r"files: moved /docs/hello.txt to the Recycle Bin as hello.txt"):
+            return "Delete did not move hello.txt to the Recycle Bin"
+        if not wait_for(r"files: /docs \(0 entries\)"):
+            return "/docs was not listed again after the delete"
+        before = count(r"files: / \(")
+        click(*up_b)
+        if wait_new(r"files: / \(\d+ entries\)", before, 5) is None:
+            return "the Up button did not go to /"
+        press(qmp, "end")
+        press(qmp, "ret")
+        if not wait_for(r"files: /trash \(\d+ entries\)"):
+            return "the Recycle Bin folder (/trash) did not open"
+        press(qmp, "down")
+        press(qmp, "r")
+        if not wait_for(r"files: restored hello.txt to /docs/hello.txt"):
+            return "R did not restore hello.txt from the Recycle Bin"
+        screenshot(qmp, "desktop_bin")
+
         # Drag Files by its title bar.
         tx, ty = files["title"]
         move_to(tx, ty)
