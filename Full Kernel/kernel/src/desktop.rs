@@ -11,36 +11,24 @@
 //! their title bars and buttons, menu entries, and what each click did.
 
 use crate::files::VFS;
-use crate::gui::{self, BIN, CALC, FILES, LOCK, NOTES, PASSWORD, RESTART, SETTINGS, SYSTEM, TERMINAL};
+use crate::gui::{self, BIN, BROWSER, CALC, FILES, LOCK, NOTES, PASSWORD, RESTART, SETTINGS, SYSTEM, TERMINAL};
 use crate::{auth, cpu, files, heap, interrupts, kprintln, pmm, process, ps2, rtc, sched, xhci};
 use alloc::string::String;
 use alloc::vec::Vec;
-use nova_desktop::Event;
+use core::sync::atomic::{AtomicU8, Ordering};
+use nova_desktop::catalog::name;
+use nova_desktop::overlay::{Cmd, Item, Notice, Tone};
+use nova_desktop::settings::{Cat, Facts, Key as SetKey, SetAct, Settings, SettingsOut};
+use nova_desktop::setup::{PAGES, Progress, Setup, SetupOut};
+use nova_desktop::{Event, Hit};
 use nova_desktop::lock::{LockKey, Mode, Outcome};
 use nova_desktop::notes::NotesReq;
-use nova_desktop::settings::SettingsOut;
 use nova_desktop::ui::KeyIn;
 use nova_desktop::apps::{Entry, Nav, PREVIEW_BYTES, Request, TRASH, join};
 use nova_fs::NodeKind;
-use nova_gfx::Rect;
+use nova_gfx::{Icon, Rect};
 use nova_kbd::{Action, Input, Key};
 use nova_ps2::Buttons;
-
-fn name(id: u32) -> &'static str {
-    match id {
-        TERMINAL => "Terminal",
-        FILES => "Files",
-        SYSTEM => "System",
-        BIN => "Recycle Bin",
-        NOTES => "Notes",
-        CALC => "Calculator",
-        SETTINGS => "Settings",
-        LOCK => "Lock",
-        PASSWORD => "Password",
-        RESTART => "Restart",
-        _ => "?",
-    }
-}
 
 fn center(r: Rect) -> (i32, i32) {
     (r.x + r.w / 2, r.y + r.h / 2)
@@ -249,56 +237,127 @@ fn format_date(t: &nova_x86::rtc::DateTime) -> String {
 
 // ---- Login and lock ----
 
+/// Wrong guesses since the screen was last unlocked, to mention afterwards.
+static WRONG: AtomicU8 = AtomicU8::new(0);
+
+fn show_lock(mode: Mode) {
+    let can = auth::can_recover();
+    gui::with(|g| {
+        g.desk.can_recover = can;
+        g.desk.show_lock(mode);
+    });
+}
+
+fn locked() -> bool {
+    gui::with(|g| g.desk.lock_shown()).flatten() == Some(Mode::Unlock)
+}
+
 /// Locks the screen. With no password set yet, asks for one instead.
 pub fn lock_now() {
     if auth::is_set() {
-        gui::with(|g| g.desk.show_lock(Mode::Unlock));
-        kprintln!("login: screen locked");
-    } else {
-        gui::with(|g| g.desk.show_lock(Mode::Create));
+        if !locked() {
+            show_lock(Mode::Unlock);
+            kprintln!("login: screen locked");
+        }
+    } else if gui::with(|g| g.desk.lock_shown()).flatten().is_none() {
+        show_lock(Mode::Create);
         kprintln!("login: no password yet; the card asks for a new one");
     }
 }
 
 /// Opens the card that sets (or changes) the password.
 pub fn password_card() {
+    if locked() {
+        return;
+    }
     let mode = if auth::is_set() { Mode::Change } else { Mode::Create };
-    gui::with(|g| g.desk.show_lock(mode));
+    show_lock(mode);
     kprintln!("login: password card open ({})", if mode == Mode::Change { "change" } else { "create" });
 }
 
-/// Acts on what the lock screen asked for. Hashing happens outside the GUI lock.
+fn notify(icon: Icon, tone: Tone, title: &str, text: &str, cmd: Option<Cmd>) {
+    kprintln!("notice: {title}");
+    gui::with(|g| g.desk.notify(Notice::new(icon, tone, title, text, cmd)));
+}
+
+/// The lock screen or a card went away.
+fn card_closed() {
+    gui::with(|g| g.refresh_cursor());
+    facts_changed();
+    if auth::is_set() {
+        let n = WRONG.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            let text = alloc::format!("{n} wrong {} before you unlocked this PC.", if n == 1 { "try" } else { "tries" });
+            notify(Icon::Shield, Tone::Warning, "Wrong password tried", &text, Some(Cmd::Settings(Cat::Account)));
+        }
+    }
+}
+
+/// Acts on what the lock screen asked for. Hashing happens outside the GUI lock; secrets are never logged.
 fn lock_outcome(out: Outcome) {
     match out {
         Outcome::None => {}
-        Outcome::Check(guess) => {
-            let ok = auth::verify(&guess);
-            drop(guess);
-            let (next, failures, mode) = gui::with(|g| {
+        Outcome::Check(_) | Outcome::CheckKey(_) => {
+            let (ok, with_key) = match out {
+                Outcome::Check(guess) => (auth::verify(guess), false),
+                Outcome::CheckKey(key) => (auth::verify_key(key), true),
+                _ => return,
+            };
+            let (next, failures) = gui::with(|g| {
                 let next = g.desk.lock_checked(ok);
-                let f = g.desk.lock_state().map_or(0, |l| l.failures());
-                (next, f, g.desk.lock_shown())
+                (next, g.desk.lock_state().map_or(0, |l| l.failures()))
             })
-            .unwrap_or((Outcome::None, 0, None));
-            match (ok, &next) {
-                (true, Outcome::Close) => kprintln!("login: unlocked"),
-                (true, _) => kprintln!("login: current password accepted"),
-                (false, _) => kprintln!("login: wrong password ({failures} in a row)"),
+            .unwrap_or((Outcome::None, 0));
+            match (ok, with_key, &next) {
+                (true, true, _) => {
+                    kprintln!("login: recovery key accepted; choosing a new password");
+                    notify(Icon::KeyRound, Tone::Warning, "Recovery key used", "The password was reset with it. If that was not you, change it now.", Some(Cmd::Settings(Cat::Account)));
+                }
+                (true, false, Outcome::Close) => kprintln!("login: unlocked"),
+                (true, false, _) => kprintln!("login: current password accepted"),
+                (false, true, _) => kprintln!("login: wrong recovery key ({failures} in a row)"),
+                (false, false, _) => kprintln!("login: wrong password ({failures} in a row)"),
             }
-            if mode.is_none() {
-                gui::with(|g| g.refresh_cursor());
+            if !ok && locked() {
+                WRONG.store(WRONG.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+            }
+            if next == Outcome::Close {
+                card_closed();
+            } else {
+                lock_outcome(next);
             }
         }
         Outcome::Set(new) => {
-            let result = auth::set(&new);
-            drop(new);
-            gui::with(|g| g.desk.lock_saved(result.as_deref().map_err(|e| e.as_str())));
+            let result = auth::set(new);
+            let offer = result.is_ok() && gui::with(|g| g.desk.lock_state().is_some_and(|l| l.wants_key())) == Some(true);
+            if offer {
+                offer_key();
+            } else {
+                gui::with(|g| g.desk.lock_saved(result.as_ref().map(|m| *m).map_err(|e| e.as_str())));
+            }
+            facts_changed();
+        }
+        Outcome::MakeKey => offer_key(),
+        Outcome::KeepKey(key) => {
+            let result = auth::keep_key(key);
+            gui::with(|g| g.desk.lock_kept(result));
+            facts_changed();
+        }
+        Outcome::Remove => {
+            let result = auth::remove();
+            gui::with(|g| g.desk.lock_saved(result.as_ref().map(|m| *m).map_err(|e| e.as_str())));
+            facts_changed();
         }
         Outcome::Close => {
             kprintln!("login: card closed");
-            gui::with(|g| g.refresh_cursor());
+            card_closed();
         }
     }
+}
+
+fn offer_key() {
+    let key = auth::new_key();
+    gui::with(|g| g.desk.lock_offer_key(key));
 }
 
 /// A key typed while the lock screen or the password card is up.
@@ -308,10 +367,113 @@ fn lock_input(input: Input) {
         Action::Key(Key::Enter) => LockKey::Enter,
         Action::Key(Key::Backspace) => LockKey::Backspace,
         Action::Key(Key::Escape) => LockKey::Escape,
+        Action::Key(Key::Tab) if input.shift => LockKey::BackTab,
+        Action::Key(Key::Tab) => LockKey::Tab,
         _ => return,
     };
     let out = gui::with(|g| g.desk.lock_key(k)).unwrap_or(Outcome::None);
     lock_outcome(out);
+}
+
+// ---- First-run setup ----
+
+/// Opens setup on page `step`.
+fn show_setup(step: usize) {
+    let (s, f) = (crate::system::settings(), facts());
+    gui::with(|g| {
+        let (p, u) = (g.desk.p, g.desk.m.u);
+        g.desk.show_setup(Setup::new(s, f, p, step, u));
+    });
+    kprintln!("setup: shown");
+    log_setup();
+}
+
+/// Opens setup where it was left, or from the start if it was finished before.
+pub fn open_setup() {
+    if locked() {
+        return;
+    }
+    let p = crate::system::progress();
+    show_setup(if p.done { 0 } else { p.step });
+}
+
+/// Logs the page and where its controls are (for the tests).
+fn log_setup() {
+    let line = gui::with(|g| {
+        let r = g.desk.setup_rect();
+        g.desk.with_setup(|v| alloc::format!("setup: page {} of {} ({}): {}", v.step() + 1, PAGES.len(), PAGES[v.step()].1, v.describe(r.w, r.h, (r.x, r.y))))
+    })
+    .flatten();
+    if let Some(l) = line {
+        kprintln!("{l}");
+    }
+}
+
+fn setup_out(out: SetupOut) {
+    let step = gui::with(|g| g.desk.with_setup(|v| v.step())).flatten().unwrap_or(0);
+    let before = crate::system::progress();
+    match out {
+        SetupOut::None | SetupOut::Redraw => {}
+        SetupOut::Changed => {
+            if let Some(s) = gui::with(|g| g.desk.with_setup(|v| v.s.clone())).flatten() {
+                change_settings(s);
+            }
+        }
+        SetupOut::Moved(_) => {
+            // Where to continue after a restart. Looking through a finished setup again changes nothing.
+            if !before.done {
+                crate::system::save_progress(Progress { step, ..before });
+            }
+            log_setup();
+        }
+        SetupOut::Press(k) => press(k),
+        SetupOut::Later => {
+            gui::with(|g| g.desk.close_setup());
+            if before.done {
+                kprintln!("setup: closed");
+            } else {
+                crate::system::save_progress(Progress { step, done: false, later: true });
+                kprintln!("setup: put off at page {}", step + 1);
+                notify(Icon::Sparkles, Tone::Info, "Finish setting up Nova", "Continue where you left off: click here, or open Settings, About.", Some(Cmd::Setup));
+            }
+            setup_closed();
+        }
+        SetupOut::Finish => {
+            crate::system::save_progress(Progress { step: 0, done: true, later: false });
+            gui::with(|g| {
+                g.desk.close_setup();
+                g.desk.withdraw("Finish setting up Nova");
+            });
+            kprintln!("setup: finished");
+            setup_closed();
+        }
+    }
+}
+
+fn setup_closed() {
+    facts_changed();
+    gui::with(|g| g.refresh_cursor());
+}
+
+/// Covers the desktop with what has to come first: the lock screen if there is a password, and first-run
+/// setup if this installation has not been through it. Called as soon as the settings are known, before the
+/// shell exists, so there is no moment in which the desktop can be used without the password.
+pub fn enter() {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    apply(&crate::system::settings());
+    if files::root_disk().is_none() {
+        notify(Icon::HardDrive, Tone::Warning, "Not kept after restart", "Nova has no disk of its own here, so files and settings live in memory.", Some(Cmd::Settings(Cat::Privacy)));
+    }
+    if crate::system::progress().pending() {
+        show_setup(crate::system::progress().step);
+    }
+    if auth::is_set() {
+        show_lock(Mode::Unlock);
+        kprintln!("login: locked at boot; the password opens the desktop");
+    }
 }
 
 fn restart() -> ! {
@@ -363,6 +525,10 @@ fn refresh_system() {
 }
 
 fn open_app(id: u32) {
+    if id == BROWSER {
+        open_browser();
+        return;
+    }
     if id == BIN {
         gui::with(|g| g.show(FILES));
         log_geometry(FILES, "opened");
@@ -386,6 +552,31 @@ fn open_app(id: u32) {
     log_controls(id);
 }
 
+/// The installed browser to open: the chosen one, or any if that one is not there.
+fn browser() -> Option<(String, String)> {
+    let chosen = crate::system::settings().browser;
+    let mut all = crate::system::browsers();
+    let i = all.iter().position(|(n, _)| n.eq_ignore_ascii_case(&chosen)).unwrap_or(0);
+    (!all.is_empty()).then(|| all.swap_remove(i))
+}
+
+/// Starts the browser. Programs have no windows of their own yet: what it prints appears in the Terminal.
+fn open_browser() {
+    let Some((name, path)) = browser() else {
+        notify(Icon::Globe, Tone::Warning, "The browser is gone", "Its program is no longer on the disk.", Some(Cmd::Settings(Cat::Apps)));
+        facts_changed();
+        return;
+    };
+    gui::with(|g| g.show(TERMINAL));
+    match process::spawn(&path, "") {
+        Ok((pid, _)) => kprintln!("browser: {name} started ({path}, process {pid})"),
+        Err(e) => {
+            kprintln!("browser: {name} did not start: {e}");
+            notify(Icon::Globe, Tone::Warning, "Browser did not start", &e, Some(Cmd::Settings(Cat::Apps)));
+        }
+    }
+}
+
 /// Logs where an app's buttons are on screen (for the tests).
 fn log_controls(id: u32) {
     let line = gui::with(|g| {
@@ -401,13 +592,7 @@ fn log_controls(id: u32) {
                 let parts: Vec<String> = ["back", "forward", "up", "delete", "restore", "empty"].iter().filter_map(|n| g.files.button_center(n, w).map(|p| alloc::format!("{n} at {}", at(p)))).collect();
                 Some(alloc::format!("files: buttons: {}", parts.join(", ")))
             }
-            SETTINGS => Some(alloc::format!(
-                "settings: controls: wallpaper next at {}, lock next at {}, password at {}, clock next at {}",
-                at(g.settings.control_center(2, true, w)),
-                at(g.settings.control_center(0, true, w)),
-                at(g.settings.control_center(4, true, w)),
-                at(g.settings.control_center(3, true, w))
-            )),
+            SETTINGS => Some(alloc::format!("settings: controls: {}", g.settings.describe(w, h, (c.x, c.y)))),
             NOTES => {
                 let (sx, sy) = g.notes.tool_center("Save")?;
                 Some(alloc::format!("notes: toolbar: Save at {}", at((sx, sy))))
@@ -440,8 +625,8 @@ fn rerender(id: u32) {
     }
 }
 
-/// The Settings window, with fresh "About this PC" lines.
-fn refresh_settings() {
+/// What Settings and setup need to know about this PC and the account right now.
+fn facts() -> Facts {
     let mut about: Vec<(String, String)> = Vec::new();
     about.push((String::from("Nova"), alloc::format!("Full Kernel {}", env!("CARGO_PKG_VERSION"))));
     about.push((String::from("CPUs"), alloc::format!("{} online", cpu::online_count())));
@@ -449,15 +634,33 @@ fn refresh_settings() {
         about.push((String::from("Memory"), alloc::format!("{} MiB", s.tracked_frames * 4 / 1024)));
     }
     about.push((String::from("Disk"), String::from(if files::root_disk().is_some() { "Nova disk mounted at /" } else { "none (files live in RAM)" })));
-    let s = crate::system::settings();
-    let set = auth::is_set();
+    Facts {
+        password_set: auth::is_set(),
+        recovery_set: auth::can_recover(),
+        id: auth::id_text(),
+        keeps: files::root_disk().is_some(),
+        stored: String::from(crate::system::stored_where()),
+        browsers: crate::system::browsers().into_iter().map(|(n, _)| n).collect(),
+        setup_open: crate::system::progress().later,
+        about,
+    }
+}
+
+/// Something outside the settings changed (the password, setup, an installed browser): show it everywhere.
+fn facts_changed() {
+    let (s, f) = (crate::system::settings(), facts());
+    let b = browser().map(|(n, _)| n);
     gui::with(|g| {
+        g.set_apps(&s, b.as_deref());
+        g.desk.with_setup(|v| v.facts = f.clone());
         g.settings.s = s;
-        g.settings.password_set = set;
-        g.settings.stored = String::from(crate::system::stored_where());
-        g.settings.about = about;
+        g.settings.facts = f;
         g.render_settings();
     });
+}
+
+fn refresh_settings() {
+    facts_changed();
 }
 
 /// Does what Notes asked for (outside the GUI lock) and hands it the answer.
@@ -504,37 +707,167 @@ fn notes_request(req: Option<NotesReq>) {
     }
 }
 
-/// A setting changed: apply it and save it.
-fn settings_changed() {
-    let Some(s) = gui::with(|g| {
-        let s = g.settings.s;
-        g.apply_theme(s.theme);
-        s
-    }) else {
-        return;
-    };
-    let r = crate::system::save(s);
+/// The hour of the day, for the automatic theme.
+fn hour() -> u8 {
+    rtc::now().map(local_time).map_or(12, |t| t.hour)
+}
+
+/// Makes the desktop follow these settings.
+fn apply(s: &Settings) {
+    if let Some(t) = rtc::now().map(local_time) {
+        gui::set_clock(&format_clock(&t));
+    }
+    let h = hour();
+    if gui::with(|g| g.apply_look(s, h)) == Some(true) {
+        refresh_system();
+    }
+    facts_changed();
+}
+
+/// Settings changed (in Settings, setup, a menu or the panel): save them and follow them.
+fn change_settings(s: Settings) {
+    let r = crate::system::save(s.clone());
     kprintln!(
         "settings: lock after {} min, {}, {} clock, wallpaper {}{}",
         s.lock_minutes,
         nova_desktop::settings::offset_text(s.utc_offset_min),
         if s.clock_24h { "24-hour" } else { "12-hour" },
-        nova_desktop::settings::THEMES[s.theme].name,
+        s.paper().name,
         if r.is_err() { " (not saved)" } else { "" }
     );
-    if let Some(t) = rtc::now().map(local_time) {
-        gui::set_clock(&format_clock(&t));
+    kprintln!("settings: look {:?}, accent {}, mode {:?}, motion {}, browser {}", s.appearance, s.accent, s.perf, if s.effects().motion { "on" } else { "off" }, if s.browser.is_empty() { "undecided" } else { &s.browser });
+    apply(&s);
+    if let Err(e) = r {
+        notify(Icon::TriangleAlert, Tone::Warning, "Settings not saved", &e, None);
     }
-    refresh_settings();
+}
+
+/// A single setting changed from a menu or the panel.
+fn set(act: SetAct) {
+    let mut s = crate::system::settings();
+    if s.apply(act, &facts()) {
+        change_settings(s);
+    }
+}
+
+/// A button of Settings or setup that opens something.
+fn press(k: SetKey) {
+    match k {
+        SetKey::Password => password_card(),
+        SetKey::RecoveryKey if auth::is_set() => {
+            show_lock(Mode::NewKey);
+            kprintln!("login: password card open (new recovery key)");
+        }
+        SetKey::RemovePassword if auth::is_set() => {
+            show_lock(Mode::Remove);
+            kprintln!("login: password card open (remove)");
+        }
+        SetKey::LockNow => lock_now(),
+        SetKey::RunSetup => open_setup(),
+        _ => {}
+    }
 }
 
 fn settings_out(out: SettingsOut) {
     match out {
-        SettingsOut::Changed => settings_changed(),
-        SettingsOut::Password => password_card(),
+        SettingsOut::Changed => {
+            if let Some(s) = gui::with(|g| g.settings.s.clone()) {
+                change_settings(s);
+            }
+        }
+        SettingsOut::Press(k) => press(k),
+        SettingsOut::Redraw => {
+            gui::with(|g| g.render_settings());
+            log_controls(SETTINGS);
+        }
         SettingsOut::None => {
             gui::with(|g| g.render_settings());
         }
+    }
+}
+
+/// Files' right-click menu, by number.
+const FILE_OPEN: u32 = 1;
+const FILE_EDIT: u32 = 2;
+const FILE_DELETE: u32 = 3;
+const FILE_RESTORE: u32 = 4;
+const FILE_EMPTY: u32 = 5;
+const FILE_UP: u32 = 6;
+
+/// A right-click at (x, y) in Files: selects what is there and opens its menu.
+fn files_menu(x: i32, y: i32) {
+    let req = gui::with(|g| {
+        let (w, h) = g.content_size(FILES);
+        g.files.point_at(x, y, w, h)
+    })
+    .flatten();
+    if req.is_some() {
+        fulfil(req);
+    }
+    let shown = gui::with(|g| {
+        g.render_files();
+        let e = g.files.selected().filter(|e| e.name != "..").cloned();
+        let any = e.is_some();
+        let file = e.is_some_and(|e| !e.dir);
+        let items = if g.files.in_trash() {
+            alloc::vec![
+                Item::new(Icon::Undo2, "Restore", Cmd::App(FILE_RESTORE)).when(any),
+                Item::new(Icon::Trash2, "Empty the Recycle Bin", Cmd::App(FILE_EMPTY)).when(any),
+            ]
+        } else {
+            alloc::vec![
+                Item::new(Icon::FolderOpen, "Open", Cmd::App(FILE_OPEN)).when(any),
+                Item::new(Icon::NotebookPen, "Edit in Notes", Cmd::App(FILE_EDIT)).when(file),
+                Item::new(Icon::ArrowUp, "Up one folder", Cmd::App(FILE_UP)).when(g.files.path != "/"),
+                Item::new(Icon::Trash2, "Delete", Cmd::App(FILE_DELETE)).when(any),
+            ]
+        };
+        let (px, py) = g.desk.pointer();
+        g.desk.open_popup(items, px, py);
+        g.desk.popup_items()
+    })
+    .flatten();
+    log_popup(shown);
+}
+
+fn log_popup(items: Option<Vec<(String, Rect)>>) {
+    let Some(items) = items else { return };
+    let s: Vec<String> = items.iter().map(|(l, r)| alloc::format!("{l} at ({}, {})", center(*r).0, center(*r).1)).collect();
+    kprintln!("desktop: right-click menu: {}", s.join(", "));
+}
+
+fn file_command(n: u32) {
+    let nav = match n {
+        FILE_OPEN => Nav::Open,
+        FILE_DELETE => Nav::Delete,
+        FILE_RESTORE => Nav::Restore,
+        FILE_UP => Nav::Back,
+        FILE_EDIT => return edit_in_notes(),
+        FILE_EMPTY => return fulfil(Some(Request::EmptyTrash)),
+        _ => return,
+    };
+    let req = gui::with(|g| {
+        let (_, h) = g.content_size(FILES);
+        g.files.key(nav, h)
+    })
+    .flatten();
+    fulfil(req);
+}
+
+/// Carries out a menu entry, a notification or a button of the panel.
+fn command(cmd: Cmd) {
+    match cmd {
+        Cmd::Open(id) => open_app(id),
+        Cmd::Settings(cat) => {
+            gui::with(|g| g.settings.open(cat));
+            open_app(SETTINGS);
+        }
+        Cmd::Set(act) => set(act),
+        Cmd::Lock => lock_now(),
+        Cmd::Setup => open_setup(),
+        Cmd::App(n) => file_command(n),
+        // The desktop did the others itself.
+        _ => {}
     }
 }
 
@@ -555,6 +888,7 @@ fn key_in(i: Input) -> Option<KeyIn> {
         Action::Key(Key::End) => KeyIn::End,
         Action::Key(Key::PageUp) => KeyIn::PageUp,
         Action::Key(Key::PageDown) => KeyIn::PageDown,
+        Action::Key(Key::Tab) if i.shift => KeyIn::BackTab,
         Action::Key(Key::Tab) => KeyIn::Tab,
         Action::Key(Key::Escape) => KeyIn::Escape,
         _ => return None,
@@ -575,6 +909,8 @@ fn handle(e: Event) {
     match e {
         Event::Focused(id) => kprintln!("wm: focus {}", name(id)),
         Event::MenuOpened => {
+            // A browser may have been installed since.
+            facts_changed();
             let items = gui::with(|g| {
                 let labels: Vec<String> = g.desk.menu().iter().map(|(l, _)| l.clone()).collect();
                 labels.into_iter().enumerate().map(|(i, l)| (l, center(g.desk.menu_item(i)))).collect::<Vec<_>>()
@@ -640,8 +976,8 @@ fn handle(e: Event) {
         }
         Event::Click(SETTINGS, x, y) => {
             let out = gui::with(|g| {
-                let (w, _) = g.content_size(SETTINGS);
-                g.settings.click(x, y, w)
+                let (w, h) = g.content_size(SETTINGS);
+                g.settings.click(x, y, w, h)
             })
             .unwrap_or(SettingsOut::None);
             settings_out(out);
@@ -655,6 +991,15 @@ fn handle(e: Event) {
             fulfil(req);
         }
         Event::Click(..) => {}
+        Event::Context(FILES, x, y) => files_menu(x, y),
+        Event::Context(..) => {}
+        Event::Command(cmd) => command(cmd),
+        Event::Panel(open) => {
+            let line = gui::with(|g| nova_desktop::ui::describe(&g.desk.panel_widgets(), (0, 0))).unwrap_or_default();
+            kprintln!("desktop: panel {}", if open { alloc::format!("opened: {line}") } else { String::from("closed") });
+        }
+        Event::Lock(out) => lock_outcome(out),
+        Event::Setup(out) => setup_out(out),
     }
 }
 
@@ -662,13 +1007,32 @@ fn handle(e: Event) {
 fn ui_key(input: Input) {
     // Desktop shortcuts, whatever has the focus.
     if input.ctrl && input.alt && matches!(input.action, Action::Char('l' | 'L')) {
-        if gui::with(|g| g.desk.lock_shown()).flatten().is_none() {
-            lock_now();
-        }
+        lock_now();
         return;
     }
     if gui::with(|g| g.desk.lock_shown()).flatten().is_some() {
         lock_input(input);
+        return;
+    }
+    if gui::with(|g| g.desk.setup_shown()) == Some(true) {
+        if let Some(k) = key_in(input) {
+            let out = gui::with(|g| g.desk.setup_key(k)).unwrap_or(SetupOut::None);
+            setup_out(out);
+        }
+        return;
+    }
+    if matches!(input.action, Action::Key(Key::Super)) {
+        if let Some(e) = gui::with(|g| g.desk.toggle_menu()) {
+            handle(e);
+        }
+        return;
+    }
+    if gui::with(|g| g.desk.overlay_open()) == Some(true) && !input.alt {
+        let events = key_in(input).and_then(|k| gui::with(|g| g.desk.overlay_key(k))).unwrap_or_default();
+        for e in events {
+            handle(e);
+        }
+        gui::with(|g| g.refresh_cursor());
         return;
     }
     if input.alt && matches!(input.action, Action::Key(Key::Tab)) {
@@ -713,7 +1077,11 @@ fn ui_key(input: Input) {
             return;
         }
         Some(SETTINGS) => {
-            let out = gui::with(|g| g.settings.key(k)).unwrap_or(SettingsOut::None);
+            let out = gui::with(|g| {
+                let (w, h) = g.content_size(SETTINGS);
+                g.settings.key(k, w, h)
+            })
+            .unwrap_or(SettingsOut::None);
             settings_out(out);
             return;
         }
@@ -747,8 +1115,28 @@ fn ui_key(input: Input) {
     fulfil(req);
 }
 
-/// The scroll wheel over the Files list moves the selection.
+/// The scroll wheel: pages of setup and Settings, the Terminal's history, the selection in Files.
 fn wheel(x: i32, y: i32, amount: i8) {
+    let used = gui::with(|g| {
+        if g.desk.lock_shown().is_some() {
+            return true;
+        }
+        if g.desk.setup_shown() {
+            g.desk.setup_wheel(amount as i32);
+            return true;
+        }
+        if !matches!(g.desk.hit(x, y), Hit::Content(SETTINGS, ..)) {
+            return false;
+        }
+        let (w, h) = g.content_size(SETTINGS);
+        if g.settings.wheel(amount as i32, w, h) {
+            g.render_settings();
+        }
+        true
+    });
+    if used == Some(true) {
+        return;
+    }
     if gui::with(|g| matches!(g.desk.hit(x, y), nova_desktop::Hit::Content(TERMINAL, ..))) == Some(true) {
         gui::scroll_terminal(amount as isize * -3);
         return;
@@ -779,6 +1167,7 @@ pub fn run(irq_mode: bool) -> ! {
     let loop_start = interrupts::ticks();
     let mut idle_reported = false;
     let mut clock_logged = false;
+    let mut last_hour = hour();
 
     log_geometry(TERMINAL, "open");
     // Where the icons are (centre and size), for the tests.
@@ -792,13 +1181,8 @@ pub fn run(irq_mode: bool) -> ! {
     })
     .unwrap_or_default();
     kprintln!("desktop: icons: {}", icons.join(", "));
-    let theme = crate::system::settings().theme;
-    gui::with(|g| g.apply_theme(theme));
+    enter();
     crate::system::save_boot_log();
-    if auth::is_set() {
-        gui::with(|g| g.desk.show_lock(Mode::Unlock));
-        kprintln!("login: locked at boot; the password opens the desktop");
-    }
     if let Some(l) = gui::with(|g| center(g.desk.launcher())) {
         kprintln!("desktop: ready; launcher at ({}, {})", l.0, l.1);
     }
@@ -831,8 +1215,12 @@ pub fn run(irq_mode: bool) -> ! {
                 kprintln!("mouse: wheel {}", change.wheel);
                 wheel(x, y, change.wheel);
             }
+            let menu = change.pressed.right() && !events.iter().any(|e| matches!(e, Event::Context(..)));
             for e in events {
                 handle(e);
+            }
+            if menu {
+                log_popup(gui::with(|g| g.desk.popup_items()).flatten());
             }
         }
         while let Some(k) = ps2::pop_ui_key() {
@@ -860,6 +1248,14 @@ pub fn run(irq_mode: bool) -> ! {
                 }
                 None => gui::set_clock(&alloc::format!("up {secs}s")),
             }
+            // "Auto" turns light in the morning and dark in the evening.
+            let h = hour();
+            if h != last_hour {
+                last_hour = h;
+                apply(&crate::system::settings());
+            }
+            let net = crate::net::connected();
+            gui::with(|g| g.desk.set_network(net));
             refresh_system();
             gui::with(|g| g.desk.lock_tick(secs));
             // Lock after the Settings idle time (only with a password, never twice).
@@ -867,9 +1263,10 @@ pub fn run(irq_mode: bool) -> ! {
             if mins > 0
                 && auth::is_set()
                 && ps2::idle_ticks() >= mins * 60 * interrupts::TICK_HZ as u64
-                && gui::with(|g| g.desk.lock_shown()).flatten().is_none()
+                && !locked()
             {
-                gui::with(|g| g.desk.show_lock(Mode::Unlock));
+                // This also covers a card left open, such as one showing a recovery key.
+                show_lock(Mode::Unlock);
                 kprintln!("login: locked after {mins} min without input");
             }
         }
@@ -878,6 +1275,7 @@ pub fn run(irq_mode: bool) -> ! {
             last_blink = ticks / (interrupts::TICK_HZ as u64 / 2);
             gui::blink();
         }
+        gui::animate(ticks * 1000 / interrupts::TICK_HZ as u64);
         // Proof that the CPU really sleeps: a busy loop would have spun
         // millions of times by now, an idle one wakes about once per tick.
         let looped = (ticks - loop_start) / interrupts::TICK_HZ as u64;

@@ -42,12 +42,16 @@
   TEST: like -Password but takes the password as an argument (for tools\test.ps1).
   Never use it for a real password: it ends up in the shell history.
 
+.PARAMETER SkipSetup
+  Do not show first-run setup by itself (Settings, About still opens it). For a -NoDisks
+  kernel, which has nowhere to remember that setup was done and would show it at every start.
+
 .PARAMETER ApPage
   TEST: put the other CPUs' start-up code on this page below 1 MiB (hex page
   number, e.g. 70 = 0x70000) instead of 0x8000, to prove it can live anywhere.
 #>
 param([switch]$DebugBuild, [string]$Fault = '', [switch]$NoDisks, [string]$Safe = '', [switch]$X2Apic, [string]$ApPage = '',
-      [switch]$Password, [string]$TestPassword = '')
+      [switch]$Password, [string]$TestPassword = '', [switch]$SkipSetup)
 
 # The extra certificate authority for QEMU tests must never reach a real PC.
 if ($NoDisks -or $Safe) { Remove-Item Env:NOVA_TEST_ROOT -ErrorAction SilentlyContinue }
@@ -84,7 +88,7 @@ if ($Password -or $TestPassword) {
     Remove-Variable pw
 }
 
-$buildFlags = @{ NOVA_FAULT = $Fault; NOVA_NO_DISKS = $(if ($NoDisks) { '1' } else { '' }); NOVA_SAFE = $Safe; NOVA_X2APIC = $(if ($X2Apic) { '1' } else { '' }); NOVA_AP_PAGE = $ApPage; NOVA_PASSWORD = $passwordRecord }
+$buildFlags = @{ NOVA_FAULT = $Fault; NOVA_NO_DISKS = $(if ($NoDisks) { '1' } else { '' }); NOVA_SAFE = $Safe; NOVA_X2APIC = $(if ($X2Apic) { '1' } else { '' }); NOVA_AP_PAGE = $ApPage; NOVA_PASSWORD = $passwordRecord; NOVA_SKIP_SETUP = $(if ($SkipSetup) { '1' } else { '' }) }
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -104,6 +108,7 @@ try {
     if ($Safe) { Write-Host "SAFETY NET on ($Safe): a crash or a stuck boot/desktop resets the PC after the countdown" -ForegroundColor Yellow }
     if ($X2Apic) { Write-Host 'TEST KERNEL: switches to x2APIC mode' -ForegroundColor Yellow }
     if ($ApPage) { Write-Host "TEST KERNEL: CPU start-up code on page 0x$ApPage" -ForegroundColor Yellow }
+    if ($SkipSetup) { Write-Host 'SETUP: does not come up by itself' -ForegroundColor Yellow }
     if ($passwordRecord) { Write-Host 'LOGIN: the desktop starts locked (password record built in)' -ForegroundColor Yellow }
     cargo build @cargoFlags -p nova-kernel --target x86_64-unknown-none
     if ($LASTEXITCODE -ne 0) { throw 'Kernel build failed' }

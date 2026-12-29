@@ -13,6 +13,9 @@ extern crate alloc;
 extern crate std;
 
 pub mod font;
+mod ui;
+
+pub use ui::*;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -64,12 +67,11 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
 
 /// Mixes `a` and `b`: `t` = 0 gives `a`, 255 gives `b`.
 pub const fn mix(a: Color, b: Color, t: u32) -> Color {
-    const fn ch(a: Color, b: Color, t: u32, s: u32) -> Color {
-        let x = (a >> s) & 0xFF;
-        let y = (b >> s) & 0xFF;
-        ((x * (255 - t) + y * t) / 255) << s
-    }
-    ch(a, b, t, 16) | ch(a, b, t, 8) | ch(a, b, t, 0)
+    // Red and blue are mixed together, green on its own; 255 becomes 256 so that the ends are exact.
+    let t = t + (t >> 7);
+    let rb = ((a & 0xFF00FF) * (256 - t) + (b & 0xFF00FF) * t) >> 8;
+    let g = ((a & 0x00FF00) * (256 - t) + (b & 0x00FF00) * t) >> 8;
+    (rb & 0xFF00FF) | (g & 0x00FF00)
 }
 
 /// A rectangle in pixels; may be partly or wholly off-canvas.
@@ -341,6 +343,15 @@ fn corner_coverage(px: i32, py: i32, cx: i32, cy: i32, radius: i32) -> u32 {
     (c * 255 / 16) as u32
 }
 
+/// Coverage (0..=255) of the pixel at (`x`, `y`), which is inside `r`, by `r` with corners of radius `rad`.
+pub(crate) fn round_coverage(x: i32, y: i32, r: Rect, rad: i32) -> u32 {
+    let (left, top) = (x < r.x + rad, y < r.y + rad);
+    if !(left || x >= r.right() - rad) || !(top || y >= r.bottom() - rad) {
+        return 255;
+    }
+    corner_coverage(x, y, if left { r.x + rad } else { r.right() - rad }, if top { r.y + rad } else { r.bottom() - rad }, rad)
+}
+
 /// The four corner blocks of a rectangle, saved so a rounded shape can be cut out of what was drawn over them.
 pub struct Corners {
     radius: i32,
@@ -409,79 +420,84 @@ impl Canvas {
 
     /// Fills `r` with rounded corners (soft one-pixel edge), only inside `clip`.
     pub fn fill_round(&mut self, r: Rect, radius: i32, c: Color, clip: Rect) {
-        let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
-        let area = r.intersect(&clip).intersect(&self.bounds());
-        if area.is_empty() {
-            return;
-        }
-        let centres = [(r.x + rad, r.y + rad), (r.right() - rad, r.y + rad), (r.x + rad, r.bottom() - rad), (r.right() - rad, r.bottom() - rad)];
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let left = x < r.x + rad;
-                let right = x >= r.right() - rad;
-                let top = y < r.y + rad;
-                let bottom = y >= r.bottom() - rad;
-                let cov = match (left || right, top || bottom) {
-                    (true, true) => {
-                        let (cx, cy) = centres[(bottom as usize) * 2 + right as usize];
-                        corner_coverage(x, y, cx, cy, rad)
-                    }
-                    _ => 255,
-                };
-                if cov == 255 {
-                    self.put(x, y, c);
-                } else {
-                    self.blend(x, y, c, cov);
-                }
-            }
-        }
+        self.tint_round(r, radius, c, 255, clip);
     }
 
     /// Blends `c` over a rounded rectangle by `amount`/255 (a translucent highlight), inside `clip`.
     pub fn tint_round(&mut self, r: Rect, radius: i32, c: Color, amount: u32, clip: Rect) {
         let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
         let area = r.intersect(&clip).intersect(&self.bounds());
-        let centres = [(r.x + rad, r.y + rad), (r.right() - rad, r.y + rad), (r.x + rad, r.bottom() - rad), (r.right() - rad, r.bottom() - rad)];
         for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let corner = (x < r.x + rad || x >= r.right() - rad) && (y < r.y + rad || y >= r.bottom() - rad);
-                let cov = if corner {
-                    let (cx, cy) = centres[((y >= r.bottom() - rad) as usize) * 2 + (x >= r.right() - rad) as usize];
-                    corner_coverage(x, y, cx, cy, rad)
+            // Only the corner columns of the top and bottom rows need the circle; the rest is a plain run.
+            let corner_row = y < r.y + rad || y >= r.bottom() - rad;
+            let (x0, x1) = if corner_row { ((r.x + rad).max(area.x), (r.right() - rad).min(area.right())) } else { (area.x, area.right()) };
+            if corner_row {
+                for x in (area.x..x0.min(area.right())).chain(x1.max(area.x)..area.right()) {
+                    let cov = round_coverage(x, y, r, rad);
+                    self.blend(x, y, c, amount * cov / 255);
+                }
+            }
+            if x0 < x1 {
+                let start = y as usize * self.w;
+                let run = &mut self.px[start + x0 as usize..start + x1 as usize];
+                if amount >= 255 {
+                    run.fill(c);
                 } else {
-                    255
-                };
-                self.blend(x, y, c, amount * cov / 255);
+                    for p in run {
+                        *p = mix(*p, c, amount);
+                    }
+                }
             }
         }
     }
 
     /// A soft shadow around the rounded rectangle `r`: black fading out over `spread` pixels (strongest,
-    /// `strength`/255, right at the edge), drawn only where `clip` allows. Pixels under `r` are skipped
-    /// (the window is drawn over them).
+    /// `strength`/255, right at the edge), drawn only where `clip` allows. The middle of `r` is
+    /// skipped (the window is drawn over it), but not its last `radius` rows: a window sits a little higher than its
+    /// shadow and would leave a bright line there.
     pub fn shadow(&mut self, r: Rect, radius: i32, spread: i32, strength: u32, clip: Rect) {
         let outer = Rect::new(r.x - spread, r.y - spread, r.w + 2 * spread, r.h + 2 * spread);
         let area = outer.intersect(&clip).intersect(&self.bounds());
         let rad = radius.min(r.w / 2).min(r.h / 2).max(0);
-        // Inner rectangle whose corners are the circle centres, in sixteenths of a pixel.
-        let (ix0, iy0, ix1, iy1) = ((r.x + rad) * 16, (r.y + rad) * 16, (r.right() - rad) * 16, (r.bottom() - rad) * 16);
+        // How dark it is `d` sixteenths of a pixel outside the shape: quadratic, strongest at the edge.
+        let darkness = |d: i32| -> u32 {
+            if d >= spread * 16 {
+                return 0;
+            }
+            let t = (d.max(0) as i64) * 256 / (spread as i64 * 16);
+            (strength as i64 * ((256 - t) * (256 - t) / 256) / 256) as u32
+        };
+        // The straight parts of the shape: columns between the corners, rows between the corners.
+        let (cx0, cx1, cy0, cy1) = (r.x + rad, r.right() - rad, r.y + rad, r.bottom() - rad);
         for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let in_corner = (x < r.x + rad || x >= r.right() - rad) && (y < r.y + rad || y >= r.bottom() - rad);
-                if r.contains(x, y) && !in_corner {
+            let mid_row = y >= cy0 && y < cy1;
+            let mut x = area.x;
+            while x < area.right() {
+                let mid_col = x >= cx0 && x < cx1;
+                if mid_col {
+                    // Above or below the shape the whole run is equally dark; inside it nothing is drawn.
+                    let end = cx1.min(area.right());
+                    let d = (r.y - y).max(y + 1 - r.bottom());
+                    if d > 0 || y >= cy1 {
+                        self.tint(Rect::new(x, y, end - x, 1), 0, darkness(d * 16 - 8), clip);
+                    }
+                    x = end;
                     continue;
                 }
-                let (fx, fy) = (x * 16 + 8, y * 16 + 8);
-                let dx = (ix0 - fx).max(fx - ix1).max(0) as i64;
-                let dy = (iy0 - fy).max(fy - iy1).max(0) as i64;
-                let d = isqrt((dx * dx + dy * dy) as u64) as i32 - rad * 16; // sixteenths outside the shape
-                if d >= spread * 16 {
-                    continue;
+                let d = if mid_row {
+                    (r.x - x).max(x + 1 - r.right()) * 16 - 8
+                } else {
+                    let dx = ((cx0 - x) * 16 - 8).max((x - cx1) * 16 + 8).max(0) as i64;
+                    let dy = ((cy0 - y) * 16 - 8).max((y - cy1) * 16 + 8).max(0) as i64;
+                    isqrt((dx * dx + dy * dy) as u64) as i32 - rad * 16
+                };
+                if !mid_row || d > 0 {
+                    self.blend(x, y, 0, darkness(d));
+                    x += 1;
+                } else {
+                    // Inside the shape, left or right of the middle columns.
+                    x += 1;
                 }
-                let t = (d.max(0) as i64) * 256 / (spread as i64 * 16); // 0..256 across the fade
-                let falloff = (256 - t) * (256 - t) / 256; // quadratic, 256 at the edge
-                let a = (strength as i64 * falloff / 256) as u32;
-                self.blend(x, y, 0, a);
             }
         }
     }

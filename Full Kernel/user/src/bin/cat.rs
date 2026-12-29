@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 
-use nova_user::{args, close, entry, open, println, read, write};
+use nova_user::{args, close, entry, error_text, open, println, read, write};
 
 fn main() -> i64 {
     let mut argbuf = [0u8; 256];
@@ -14,14 +14,14 @@ fn main() -> i64 {
     }
     let fd = open(path, 0);
     if fd < 0 {
-        println!("cat: {path}: error {}", -fd);
+        println!("cat: {path}: {}", error_text(fd));
         return 1;
     }
     let mut buf = [0u8; 512];
     loop {
         let n = read(fd as u64, &mut buf);
         if n < 0 {
-            println!("cat: read error {}", -n);
+            println!("cat: {}", error_text(n));
             return 1;
         }
         if n == 0 {

@@ -104,6 +104,7 @@ pub fn take_term_scroll() -> i32 {
 static LAST_INPUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn touched() {
+    crate::entropy::stir();
     LAST_INPUT.store(crate::interrupts::ticks(), Ordering::Relaxed);
 }
 
@@ -162,13 +163,13 @@ impl KeyQueue {
     }
 }
 
-/// Keys the desktop always takes, whatever has the focus: Alt+Tab (next
-/// window) and Ctrl+Alt+L (lock).
+/// Keys the desktop always takes, whatever has the focus: the Windows key
+/// (launcher), Alt+Tab (next window) and Ctrl+Alt+L (lock).
 fn desktop_shortcut(i: &Input) -> bool {
     use nova_kbd::{Action, Key};
     let alt_tab = !i.ctrl && matches!(i.action, Action::Key(Key::Tab));
     let ctrl_alt_l = i.ctrl && matches!(i.action, Action::Char('l' | 'L'));
-    i.alt && (alt_tab || ctrl_alt_l)
+    matches!(i.action, Action::Key(Key::Super)) || i.alt && (alt_tab || ctrl_alt_l)
 }
 
 /// Queues a key for whoever has the focus. Returns true if it went to the shell.

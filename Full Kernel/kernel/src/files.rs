@@ -156,9 +156,14 @@ pub fn format_disk(index: usize) -> Result<(), FsError> {
     let fs = NovaFs::format(disk)?;
     let mut vfs = VFS.lock();
     *vfs = Vfs::new();
+    crate::auth::guard(&mut vfs);
     vfs.mount("/", Box::new(fs))?;
     vfs.mount("/tmp", Box::new(TmpFs::new(RAM_FS_BYTES)))?;
     ROOT_DISK.store(index, Ordering::SeqCst);
+    drop(vfs);
+    // Settings, setup and the account move along, so formatting never quietly removes the password.
+    crate::system::carry_over();
+    crate::auth::carry_over();
     Ok(())
 }
 
@@ -186,6 +191,7 @@ pub fn errno(e: FsError) -> i64 {
     -match e {
         FsError::NotFound => 2,
         FsError::Io => 5,
+        FsError::Denied => 13,
         FsError::Exists => 17,
         FsError::NotDir => 20,
         FsError::IsDir => 21,

@@ -217,6 +217,8 @@ version         kernel version
 panic           deliberately crash the kernel (shows the panic screen)
 lock            lock the screen (asks for a password first if none is set)
 passwd          set or change the login password (on the lock-screen card)
+account         your NovaOS ID, and whether a password and recovery key are set
+setup           first-run setup again (also in Settings, About)
 reboot          restart the machine
 halt            stop everything
 Keys: Left/Right/Home/End/Delete edit, Up/Down browse history,
@@ -476,6 +478,13 @@ pub fn execute(line: &str) {
             outln("type it on the card (the characters are never shown)");
             crate::desktop::password_card();
         }
+        "account" => {
+            let yes = |b: bool| if b { "set" } else { "not set" };
+            outln(&alloc::format!("NovaOS ID     {}", crate::auth::id_text()));
+            outln(&alloc::format!("password      {}", yes(crate::auth::is_set())));
+            outln(&alloc::format!("recovery key  {}", yes(crate::auth::can_recover())));
+        }
+        "setup" => crate::desktop::open_setup(),
         "reboot" => {
             files::shutdown();
             outln("restarting...");

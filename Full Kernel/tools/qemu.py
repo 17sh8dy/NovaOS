@@ -8,7 +8,8 @@ import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BUILD = ROOT / "build"
+# NOVA_BUILD: another folder with an esp in it, so several tests can run at the same time.
+BUILD = Path(os.environ.get("NOVA_BUILD") or ROOT / "build")
 ESP = BUILD / "esp"
 
 

@@ -113,6 +113,9 @@ pub fn trash(v: &mut Vfs, path: &str) -> Result<String, String> {
     if is_mount_or_holds_one(v, &full) {
         return Err(String::from("a mounted drive or folder cannot be deleted"));
     }
+    if v.holds_guarded(&full) {
+        return Err(String::from("Nova needs this to run, so it cannot be deleted"));
+    }
     v.stat(&full).map_err(err)?;
     ensure_dir(v, DIR)?;
     // A free name in the bin: the file's own, or name~2, name~3, ...

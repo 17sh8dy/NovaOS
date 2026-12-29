@@ -1,19 +1,17 @@
-//! The Nova desktop as pure logic: windows with title bars and close /
-//! minimise buttons, stacking order and focus, dragging, a taskbar with a
-//! launcher menu, window buttons and a clock, a mouse pointer, and *damage
-//! tracking*: every change records the screen rectangles it affects, and
-//! [`Desktop::compose`] redraws exactly such a rectangle into an off-screen
-//! canvas (wallpaper, then windows bottom to top, then taskbar, menu and
-//! pointer). The kernel copies the finished rectangles to the framebuffer, so
-//! nothing flickers and nothing is drawn twice.
+//! The Nova desktop as pure logic: windows with title bars and buttons, stacking order and focus,
+//! dragging and resizing, a taskbar with the launcher, window buttons and a tray, desktop icons, a mouse
+//! pointer, and *damage tracking*: every change records the screen rectangles it affects, and
+//! [`Desktop::render`] redraws exactly those into an off-screen canvas. The kernel copies the finished
+//! rectangles to the framebuffer, so nothing flickers and nothing is drawn twice.
 //!
-//! Applications draw into their window's `content` canvas and report what they
-//! changed with [`Desktop::damage_content`]. Mouse presses come back as
-//! [`Event`]s (focus changes, menu choices, clicks inside a window with
-//! window-local coordinates) for the kernel to act on.
+//! Applications draw into their window's `content` canvas and report what they changed with
+//! [`Desktop::damage_content`]. Mouse presses come back as [`Event`]s (focus changes, menu choices,
+//! clicks inside a window with window-local coordinates) for the kernel to act on.
 //!
-//! No hardware access: everything is unit-tested on the host, down to the
-//! pixels of a composed screen.
+//! This file holds the state, windows and input; `overlay` what opens above the windows, `motion` the
+//! animations, `draw` the painting; `lock` and `setup` cover the desktop when they are up.
+//!
+//! No hardware access: everything is unit-tested on the host, down to the pixels of a composed screen.
 
 #![no_std]
 
@@ -26,74 +24,46 @@ use alloc::string::String;
 use alloc::vec::Vec;
 pub mod apps;
 pub mod calc;
+pub mod catalog;
+mod draw;
 pub mod lock;
+mod motion;
 pub mod notes;
+pub mod overlay;
 pub mod settings;
+pub mod setup;
+pub mod theme;
 pub mod ui;
 
 use lock::{Lock, LockKey, Mode, Outcome};
+use motion::{Motion, SCREEN_MS};
+use overlay::{Cmd, Item, Notice, Popup};
+use settings::Settings;
+use setup::{Setup, SetupOut};
+use theme::{Effects, Palette};
+use ui::KeyIn;
 
-use nova_gfx::{Canvas, Color, Rect, mix, rgb, text_height, text_width};
+use nova_gfx::{Canvas, Color, Face, Rect, icon_side, label_width, rgb};
 
-// ---- Look ---------------------------------------------------------------------
-
-pub const INK: Color = rgb(0xE8, 0xEC, 0xFF);
-pub const DIM: Color = rgb(0x8C, 0x94, 0xC0);
-pub const ACCENT: Color = rgb(0x6E, 0xE7, 0xD8);
-pub const DANGER: Color = rgb(0xFF, 0x6B, 0x7A);
+/// Background of the Terminal, which stays dark in every theme (programs choose their colours for it).
 pub const PANEL: Color = rgb(0x0A, 0x0C, 0x1E);
-const SKY_TOP: Color = rgb(0x07, 0x09, 0x1C);
-const SKY_BOTTOM: Color = rgb(0x1B, 0x10, 0x3A);
-const BORDER: Color = rgb(0x2A, 0x31, 0x68);
-const BORDER_FOCUS: Color = rgb(0x4A, 0x6A, 0xB0);
-const TITLE: Color = rgb(0x12, 0x15, 0x2E);
-const TITLE_FOCUS: Color = rgb(0x1C, 0x23, 0x4E);
-const BAR: Color = rgb(0x0C, 0x0F, 0x26);
-const BAR_LINE: Color = rgb(0x23, 0x29, 0x58);
-const BUTTON: Color = rgb(0x16, 0x1B, 0x3C);
-const BUTTON_ACTIVE: Color = rgb(0x24, 0x2C, 0x5E);
-const BUTTON_HOVER: Color = rgb(0x1D, 0x24, 0x4C);
-const MENU: Color = rgb(0x11, 0x14, 0x30);
-
-const ARROW: [&str; 17] = [
-    "X          ",
-    "XX         ",
-    "X.X        ",
-    "X..X       ",
-    "X...X      ",
-    "X....X     ",
-    "X.....X    ",
-    "X......X   ",
-    "X.......X  ",
-    "X........X ",
-    "X.....XXXXX",
-    "X..X..X    ",
-    "X.X X..X   ",
-    "XX  X..X   ",
-    "X    X..X  ",
-    "     X..X  ",
-    "      XX   ",
-];
 
 /// Sizes, all derived from one UI unit `u` (1 on a 800-pixel-tall screen).
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
     pub u: i32,
-    /// Font scale for window titles, the taskbar and menus.
-    pub text: i32,
     pub border: i32,
     pub title_h: i32,
     pub taskbar_h: i32,
     pub pointer_scale: i32,
-    /// Corner radius of windows and the menu.
+    /// Corner radius of windows.
     pub radius: i32,
 }
 
 impl Metrics {
     pub fn for_screen(h: usize) -> Self {
         let u = (h as i32 / 800).max(1);
-        let text = 2 * u;
-        Self { u, text, border: u, title_h: text_height(text) + 10 * u, taskbar_h: text_height(text) + 18 * u, pointer_scale: (h as i32 / 700).clamp(1, 3), radius: 8 * u }
+        Self { u, border: u, title_h: 34 * u, taskbar_h: 48 * u, pointer_scale: (h as i32 / 700).clamp(1, 3), radius: 10 * u }
     }
 }
 
@@ -136,7 +106,7 @@ struct Resizing {
 }
 
 /// A desktop icon: a shortcut to an app.
-pub struct Icon {
+pub struct DeskIcon {
     pub id: u32,
     pub label: String,
     pub selected: bool,
@@ -160,7 +130,20 @@ pub enum Hit {
     Launcher,
     TaskButton(u32),
     Taskbar,
+    /// The network, notification and clock area.
+    Tray,
+    /// The launcher, beside its entries.
+    Menu,
     MenuItem(usize),
+    /// A right-click menu and its entries.
+    Popup,
+    PopupItem(usize),
+    /// The panel above the tray, its buttons, and a notification listed in it.
+    Panel,
+    PanelItem(usize),
+    Notice(usize),
+    /// The notification that popped up.
+    Toast,
     Title(u32),
     Close(u32),
     Minimize(u32),
@@ -190,17 +173,33 @@ pub enum Event {
     Click(u32, i32, i32),
     /// The window got a new size (maximised, restored or resized): its app must redraw.
     Resized(u32),
-    /// An icon was double-clicked: open its app.
+    /// An icon was double-clicked (or clicked, with [`Settings::one_click`]): open its app.
     IconOpened(u32),
     /// The icon selection changed (a click or a finished marquee): the selected icons' ids.
     Selected(Vec<u32>),
+    /// A right-click inside a window's content: its app may answer with [`Desktop::open_popup`].
+    Context(u32, i32, i32),
+    /// Something the kernel has to do (open an app, change a setting, ...).
+    Command(Cmd),
+    /// The panel above the tray opened or closed.
+    Panel(bool),
+    /// A click on the lock screen or the password card.
+    Lock(Outcome),
+    /// A click in first-run setup.
+    Setup(SetupOut),
 }
 
 pub struct Desktop {
     w: i32,
     h: i32,
     pub m: Metrics,
+    /// The settings the desktop is drawn with, and what follows from them.
+    look: Settings,
+    pub p: Palette,
+    fx: Effects,
     wallpaper: Canvas,
+    /// The wallpaper out of focus, for panels that let it through (only when the effects ask for it).
+    blur: Option<Canvas>,
     /// Bottom to top.
     windows: Vec<Window>,
     focus: Option<u32>,
@@ -209,111 +208,141 @@ pub struct Desktop {
     drag_from: (i32, i32),
     menu: Vec<(String, u32)>,
     menu_open: bool,
+    /// What was typed into the launcher, and the entry the keyboard is on.
+    query: String,
+    menu_sel: Option<usize>,
+    popup: Option<Popup>,
+    /// Newest first.
+    notices: Vec<Notice>,
+    unread: bool,
+    /// The newest notification is on screen until then (milliseconds).
+    toast_until: Option<u64>,
+    panel_open: bool,
     pointer: (i32, i32),
     clock: String,
     date: String,
     note: String,
+    /// Is the network up? (None: there is no network card.)
+    net: Option<bool>,
     damage: Vec<Rect>,
     /// What the pointer is over (buttons light up).
     hover: Hit,
     /// The lock screen / password card, when shown (it covers everything).
     lock: Option<Lock>,
+    /// Wrong guesses so far, kept between cards so that reopening one does not reset the wait.
+    guard: (u32, u64, u64),
+    /// Is there a recovery key to reset a forgotten password with?
+    pub can_recover: bool,
+    /// First-run setup, when shown (under the password card, over everything else), and its picture.
+    setup: Option<Setup>,
+    setup_pic: Canvas,
     resizing: Option<Resizing>,
     subtitle: String,
-    sky: (Color, Color),
-    icons: Vec<Icon>,
+    icons: Vec<DeskIcon>,
     marquee: Option<Marquee>,
     /// Milliseconds, set by the kernel before presses (double-click timing).
     now_ms: u64,
-    /// The last click: when, where, and on what (see [`Desktop::click_target`]).
+    /// The last click: when, where, and on what.
     last_click: Option<(u64, i32, i32, u32)>,
+    motion: Motion,
 }
 
 /// Clicks this close in time and space on the same target are a double-click.
-/// How far a shadow reaches, how far it is cast down (in UI units) and how dark it is at the edge (0..=255).
-const SHADOW_SPREAD: i32 = 14;
-const SHADOW_DROP: i32 = 4;
-const SHADOW_STRENGTH: u32 = 150;
-const DOUBLE_CLICK_MS: u64 = 450;
-const DOUBLE_CLICK_PX: i32 = 6;
+pub(crate) const DOUBLE_CLICK_MS: u64 = 450;
+pub(crate) const DOUBLE_CLICK_PX: i32 = 6;
 /// A press moves this far before a marquee counts as dragged.
 const MARQUEE_SLOP: i32 = 3;
 
 impl Desktop {
     /// A desktop for a `w` x `h` screen; `subtitle` goes under the name on the wallpaper.
+    /// It starts with the default look and without motion, until [`Desktop::apply_look`].
     pub fn new(w: usize, h: usize, subtitle: &str) -> Self {
-        let m = Metrics::for_screen(h);
         let mut d = Self {
             w: w as i32,
             h: h as i32,
-            m,
+            m: Metrics::for_screen(h),
+            look: Settings::default(),
+            p: Palette::default(),
+            fx: Effects::default(),
             wallpaper: Canvas::new(w, h, 0),
+            blur: None,
             windows: Vec::new(),
             focus: None,
             drag: None,
             drag_from: (0, 0),
             menu: Vec::new(),
             menu_open: false,
+            query: String::new(),
+            menu_sel: None,
+            popup: None,
+            notices: Vec::new(),
+            unread: false,
+            toast_until: None,
+            panel_open: false,
             pointer: (w as i32 / 2, h as i32 / 2),
             clock: String::new(),
             date: String::new(),
             note: String::new(),
+            net: None,
             damage: Vec::new(),
             hover: Hit::Desktop,
             lock: None,
+            guard: (0, 0, 0),
+            can_recover: false,
+            setup: None,
+            setup_pic: Canvas::new(1, 1, 0),
             resizing: None,
             subtitle: String::from(subtitle),
-            sky: (SKY_TOP, SKY_BOTTOM),
             icons: Vec::new(),
             marquee: None,
             now_ms: 0,
             last_click: None,
+            motion: Motion::default(),
         };
         d.paint_wallpaper();
         d.damage_all();
         d
     }
 
-    /// New wallpaper colours (a Settings theme); repaints everything.
-    pub fn set_wallpaper(&mut self, top: Color, bottom: Color) {
-        if self.sky != (top, bottom) {
-            self.sky = (top, bottom);
-            self.paint_wallpaper();
-            self.damage_all();
+    /// Draws with these settings from now on (`hour` decides for the automatic theme). Returns true if
+    /// anything looks different; app windows must then be redrawn with [`Desktop::p`].
+    pub fn apply_look(&mut self, s: &Settings, hour: u8) -> bool {
+        let (p, fx) = (s.palette(hour), s.effects());
+        let icons_changed = s.icons != self.look.icons || s.compact != self.look.compact;
+        if p == self.p && fx == self.fx && *s == self.look {
+            return false;
         }
+        let repaint = s.wallpaper != self.look.wallpaper || fx.glass != self.fx.glass;
+        let had_motion = self.fx.motion;
+        self.look = s.clone();
+        self.p = p;
+        self.fx = fx;
+        if had_motion && !fx.motion {
+            self.settle();
+        }
+        if repaint {
+            self.paint_wallpaper();
+        }
+        if icons_changed {
+            for i in &mut self.icons {
+                i.selected = false;
+            }
+        }
+        for w in self.windows.iter_mut().filter(|w| w.id != catalog::TERMINAL) {
+            w.fill = p.panel;
+        }
+        // Only the settings' own page may cover the change; the whole screen fades to the new look.
+        self.cross(self.screen(), SCREEN_MS);
+        self.damage_all();
+        true
     }
 
-    fn paint_wallpaper(&mut self) {
-        let (w, h, u) = (self.w, self.h, self.m.u);
-        let (sky_top, sky_bottom) = self.sky;
-        let subtitle = self.subtitle.clone();
-        let subtitle = subtitle.as_str();
-        let wp = &mut self.wallpaper;
-        wp.gradient(sky_top, sky_bottom);
-        // A sprinkle of faint stars (a fixed pseudo-random pattern).
-        let mut seed: u32 = 0x9E37_79B9;
-        for _ in 0..(w * h / 9000).max(8) {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            let x = (seed % w as u32) as i32;
-            let y = ((seed >> 12) % h as u32) as i32;
-            let base = wp.get(x, y).unwrap_or(0);
-            wp.put(x, y, mix(base, INK, 60 + (seed >> 24) % 120));
-        }
-        // The emblem sits right of centre, where a freshly opened Terminal
-        // (left two thirds) leaves the wallpaper visible.
-        let cx = w * 82 / 100;
-        let cy = (h - self.m.taskbar_h) * 52 / 100;
-        let r = 40 * u;
-        let glow = mix(sky_bottom, ACCENT, 70);
-        wp.star(cx, cy - 30 * u, r, glow);
-        let name = "NOVA OS";
-        let s = 4 * u;
-        let bounds = wp.bounds();
-        wp.text(cx - text_width(name, s) / 2, cy + r - 10 * u, s, mix(sky_bottom, INK, 90), name, bounds);
-        let s2 = 2 * u;
-        wp.text(cx - text_width(subtitle, s2) / 2, cy + r + text_height(s) + 2 * u, s2, mix(sky_bottom, DIM, 120), subtitle, bounds);
+    pub fn look(&self) -> &Settings {
+        &self.look
+    }
+
+    pub fn effects(&self) -> Effects {
+        self.fx
     }
 
     pub fn width(&self) -> i32 {
@@ -339,46 +368,48 @@ impl Desktop {
         Rect::new(0, 0, self.w, self.h - self.m.taskbar_h)
     }
 
-    pub fn launcher(&self) -> Rect {
+    /// Everything on the left (or in the middle) of the taskbar: the launcher, then the window buttons.
+    fn bar_items(&self) -> (Rect, Vec<(u32, Rect)>) {
         let u = self.m.u;
         let bar = self.taskbar();
-        Rect::new(4 * u, bar.y + 4 * u, text_width("Nova", self.m.text) + 40 * u, bar.h - 8 * u)
+        let (y, h, gap) = (bar.y + 6 * u, bar.h - 12 * u, 5 * u);
+        let mut ids: Vec<u32> = self.windows.iter().filter(|w| w.state != State::Closed).map(|w| w.id).collect();
+        ids.sort_unstable();
+        let lw = label_width(Face::Strong, u, "Nova") + 46 * u;
+        // Names shrink, then disappear, when there are more windows than room.
+        let room = self.tray().x - lw - 24 * u;
+        let n = ids.len().max(1) as i32;
+        let mut bw = if self.look.taskbar_labels { (156 * u).min(room / n - gap) } else { 44 * u };
+        if bw < 90 * u {
+            bw = (44 * u).min(room / n - gap).max(12 * u);
+        }
+        let total = lw + ids.len() as i32 * (bw + gap);
+        let x = if self.look.taskbar_center { ((self.w - total) / 2).min(self.tray().x - total - 8 * u).max(6 * u) } else { 6 * u };
+        let launcher = Rect::new(x, y, lw, h);
+        (launcher, ids.iter().enumerate().map(|(i, &id)| (id, Rect::new(launcher.right() + gap + i as i32 * (bw + gap), y, bw, h))).collect())
+    }
+
+    pub fn launcher(&self) -> Rect {
+        self.bar_items().0
     }
 
     /// Taskbar buttons of the windows that are open or minimised (in the order they were created).
     pub fn task_buttons(&self) -> Vec<(u32, Rect)> {
-        let u = self.m.u;
-        let l = self.launcher();
-        let mut ids: Vec<u32> = self.windows.iter().filter(|w| w.state != State::Closed).map(|w| w.id).collect();
-        ids.sort_unstable();
-        let bw = 150 * u;
-        ids.iter().enumerate().map(|(i, &id)| (id, Rect::new(l.right() + 8 * u + i as i32 * (bw + 4 * u), l.y, bw, l.h))).collect()
+        self.bar_items().1
     }
 
-    fn clock_rect(&self) -> Rect {
+    fn task_rect(&self, id: u32) -> Option<Rect> {
+        self.task_buttons().into_iter().find(|(i, _)| *i == id).map(|(_, r)| r)
+    }
+
+    /// The right end of the taskbar: network, notifications, clock.
+    pub fn tray(&self) -> Rect {
         let u = self.m.u;
         let bar = self.taskbar();
-        let text = if self.note.is_empty() { self.clock.clone() } else { alloc::format!("{}    {}", self.note, self.clock) };
-        let tw = text_width(&text, self.m.text) + 16 * u;
-        Rect::new(self.w - tw - 4 * u, bar.y, tw + 4 * u, bar.h)
-    }
-
-    fn item_h(&self) -> i32 {
-        text_height(self.m.text) + 14 * self.m.u
-    }
-
-    pub fn menu_rect(&self) -> Rect {
-        let u = self.m.u;
-        let n = self.menu.len() as i32;
-        let h = n * self.item_h() + 8 * u;
-        Rect::new(self.launcher().x, self.taskbar().y - h - 4 * u, 200 * u, h)
-    }
-
-    /// Screen rectangle of launcher entry `i`.
-    pub fn menu_item(&self, i: usize) -> Rect {
-        let r = self.menu_rect();
-        let u = self.m.u;
-        Rect::new(r.x + 4 * u, r.y + 4 * u + i as i32 * self.item_h(), r.w - 8 * u, self.item_h())
+        let icon = icon_side(18, u) + 10 * u;
+        let note = if self.note.is_empty() { 0 } else { label_width(Face::Small, u, &self.note) + 10 * u };
+        let w = 20 * u + icon + if self.net.is_some() { icon } else { 0 } + note + label_width(Face::Strong, u, &self.clock);
+        Rect::new(self.w - w - 6 * u, bar.y + 6 * u, w, bar.h - 12 * u)
     }
 
     fn title_rect(&self, w: &Window) -> Rect {
@@ -434,39 +465,31 @@ impl Desktop {
         Some(Rect::new(w.rect.x + b, w.rect.y + b + self.m.title_h, w.content.width() as i32, w.content.height() as i32))
     }
 
+    fn pointer_scale(&self) -> i32 {
+        self.m.pointer_scale * if self.look.large_pointer { 2 } else { 1 }
+    }
+
     fn pointer_rect(&self) -> Rect {
-        let s = self.m.pointer_scale;
+        let s = self.pointer_scale();
         Rect::new(self.pointer.0, self.pointer.1, 11 * s, 17 * s)
-    }
-
-    /// The area a soft shadow can reach around `r` (it is cast a little downwards).
-    fn shadow(&self, r: Rect) -> Rect {
-        let (spread, drop) = (SHADOW_SPREAD * self.m.u, SHADOW_DROP * self.m.u);
-        Rect::new(r.x - spread, r.y - spread + drop, r.w + 2 * spread, r.h + 2 * spread)
-    }
-
-    /// Draws the soft shadow of the rounded rectangle `r` (what goes under a window or the menu).
-    fn cast_shadow(&self, back: &mut Canvas, r: Rect, radius: i32, clip: Rect) {
-        let u = self.m.u;
-        back.shadow(r.offset(0, SHADOW_DROP * u), radius, SHADOW_SPREAD * u, SHADOW_STRENGTH, clip);
     }
 
     // ---- Desktop icons and the marquee ----
 
     /// Sets the icons (id, label), laid out top to bottom down the left side.
     pub fn set_icons(&mut self, icons: Vec<(u32, String)>) {
-        self.icons = icons.into_iter().map(|(id, label)| Icon { id, label, selected: false }).collect();
+        self.icons = icons.into_iter().map(|(id, label)| DeskIcon { id, label, selected: false }).collect();
         let work = self.work_area();
         self.add_damage(Rect::new(0, 0, self.icon_cell().0 * 3, work.h));
     }
 
-    pub fn icons(&self) -> &[Icon] {
+    pub fn icons(&self) -> &[DeskIcon] {
         &self.icons
     }
 
     /// Width and height of one icon cell.
     fn icon_cell(&self) -> (i32, i32) {
-        (172 * self.m.u, 84 * self.m.u)
+        if self.look.compact { (96 * self.m.u, 80 * self.m.u) } else { (108 * self.m.u, 96 * self.m.u) }
     }
 
     /// Where icon number `i` is (the whole cell: badge and label).
@@ -536,7 +559,6 @@ impl Desktop {
             self.select_icons(|_, r| r.intersects(&band));
         }
     }
-
     // ---- Windows ----
 
     fn find(&self, id: u32) -> Option<&Window> {
@@ -582,6 +604,7 @@ impl Desktop {
         self.set_focus(Some(id));
         self.damage_window(id);
         self.damage_taskbar();
+        self.animate_in(id, State::Closed);
     }
 
     /// Lets a window be maximised and resized (it gets a maximise button and resize edges).
@@ -598,6 +621,7 @@ impl Desktop {
         let b = self.m.border;
         let cw = (r.w - 2 * b).max(1);
         let ch = (r.h - self.m.title_h - 2 * b).max(1);
+        self.drop_anim(id);
         self.damage_window(id);
         let w = &mut self.windows[i];
         w.rect = Rect::new(r.x, r.y, cw + 2 * b, ch + self.m.title_h + 2 * b);
@@ -612,16 +636,17 @@ impl Desktop {
         if !self.windows[i].resizable {
             return false;
         }
+        let from = self.windows[i].rect;
         match self.windows[i].restore.take() {
             Some(r) => self.apply_rect(id, r),
             None => {
-                let old = self.windows[i].rect;
-                self.windows[i].restore = Some(old);
+                self.windows[i].restore = Some(from);
                 let work = self.work_area();
                 self.apply_rect(id, work);
             }
         }
         self.show(id);
+        self.animate_size(id, from);
         true
     }
 
@@ -673,7 +698,10 @@ impl Desktop {
     /// Opens (or restores) a window, raises and focuses it.
     pub fn show(&mut self, id: u32) {
         let Some(i) = self.index(id) else { return };
-        self.windows[i].state = State::Open;
+        let was = core::mem::replace(&mut self.windows[i].state, State::Open);
+        if was != State::Open {
+            self.animate_in(id, was);
+        }
         self.raise(id);
         self.set_focus(Some(id));
         self.damage_window(id);
@@ -691,6 +719,9 @@ impl Desktop {
     fn hide(&mut self, id: u32, state: State) {
         let Some(i) = self.index(id) else { return };
         self.damage_window(id);
+        if self.windows[i].state == State::Open {
+            self.animate_out(id, state == State::Minimized);
+        }
         self.windows[i].state = state;
         if self.drag.is_some_and(|d| d.0 == id) {
             self.drag = None;
@@ -737,6 +768,7 @@ impl Desktop {
         if (x, y) == (r.x, r.y) {
             return;
         }
+        self.drop_anim(id);
         self.damage_window(id);
         self.windows[i].rect.x = x;
         self.windows[i].rect.y = y;
@@ -745,54 +777,44 @@ impl Desktop {
 
     // ---- Bits of chrome ----
 
-    pub fn set_menu(&mut self, items: Vec<(String, u32)>) {
-        self.menu = items;
-    }
-
-    /// The launcher's entries: (label, id).
-    pub fn menu(&self) -> &[(String, u32)] {
-        &self.menu
-    }
-
-    pub fn menu_is_open(&self) -> bool {
-        self.menu_open
-    }
-
-    fn set_menu_open(&mut self, open: bool) {
-        if self.menu_open != open {
-            self.add_damage(self.menu_rect().union(&self.shadow(self.menu_rect())));
-            self.menu_open = open;
-            self.damage_taskbar();
-        }
-    }
-
     /// The clock text on the right of the taskbar.
     pub fn set_clock(&mut self, clock: &str) {
         if self.clock != clock {
-            self.damage_taskbar();
             self.clock = String::from(clock);
             self.damage_taskbar();
-            if self.lock.is_some() {
-                self.add_damage(Lock::clock_rect(&self.m, self.screen()));
-            }
+            self.damage_clocks();
         }
     }
 
-    /// The date under the lock screen's clock.
+    /// The date under the lock screen's clock and in the panel.
     pub fn set_date(&mut self, date: &str) {
         if self.date != date {
             self.date = String::from(date);
-            if self.lock.is_some() {
-                self.add_damage(Lock::clock_rect(&self.m, self.screen()));
-            }
+            self.damage_clocks();
+        }
+    }
+
+    fn damage_clocks(&mut self) {
+        if self.lock.is_some() {
+            self.add_damage(Lock::clock_rect(&self.m, self.screen()));
+        }
+        if self.panel_open {
+            self.add_damage(self.panel_rect());
         }
     }
 
     /// A short status text left of the clock.
     pub fn set_note(&mut self, note: &str) {
         if self.note != note {
-            self.damage_taskbar();
             self.note = String::from(note);
+            self.damage_taskbar();
+        }
+    }
+
+    /// Shows whether the network is up (`None`: no network card, no symbol).
+    pub fn set_network(&mut self, up: Option<bool>) {
+        if self.net != up {
+            self.net = up;
             self.damage_taskbar();
         }
     }
@@ -805,15 +827,18 @@ impl Desktop {
 
     /// What is at (x, y).
     pub fn hit(&self, x: i32, y: i32) -> Hit {
-        if self.lock.is_some() {
+        if self.lock.is_some() || self.setup.is_some() {
             return Hit::Desktop;
         }
-        if self.menu_open && self.menu_rect().contains(x, y) {
-            return (0..self.menu.len()).find(|&i| self.menu_item(i).contains(x, y)).map_or(Hit::Desktop, Hit::MenuItem);
+        if let Some(h) = self.overlay_hit(x, y) {
+            return h;
         }
         if self.taskbar().contains(x, y) {
             if self.launcher().contains(x, y) {
                 return Hit::Launcher;
+            }
+            if self.tray().contains(x, y) {
+                return Hit::Tray;
             }
             return self.task_buttons().iter().find(|(_, r)| r.contains(x, y)).map_or(Hit::Taskbar, |(id, _)| Hit::TaskButton(*id));
         }
@@ -861,6 +886,10 @@ impl Desktop {
         self.add_damage(self.pointer_rect());
         self.pointer = (x, y);
         self.add_damage(self.pointer_rect());
+        if self.lock.is_some() || self.setup.is_some() {
+            self.hover_card(x, y);
+            return;
+        }
         if let Some((id, gx, gy)) = self.drag {
             self.move_window(id, x - gx, y - gy);
         }
@@ -891,7 +920,12 @@ impl Desktop {
         match h {
             Hit::Launcher => Some(self.launcher()),
             Hit::TaskButton(id) => self.task_buttons().into_iter().find(|(i, _)| *i == id).map(|(_, r)| r),
-            Hit::MenuItem(i) => Some(self.menu_item(i)),
+            // A little room above, where a tile pointed at rises to.
+            Hit::MenuItem(i) => Some(self.menu_item(i).inset(-2 * self.m.u)),
+            Hit::Tray => Some(self.tray()),
+            Hit::PopupItem(_) => self.popup.as_ref().map(|p| p.rect),
+            Hit::PanelItem(_) | Hit::Notice(_) if self.panel_open => Some(self.panel_rect()),
+            Hit::Toast => Some(self.toast_rect()),
             Hit::Close(id) => self.find(id).map(|w| self.close_rect(w)),
             Hit::Maximize(id) => self.find(id).and_then(|w| self.maximize_rect(w)),
             Hit::Icon(id) => self.icons.iter().position(|i| i.id == id).map(|i| self.icon_rect(i)),
@@ -905,6 +939,7 @@ impl Desktop {
             return;
         }
         let old = core::mem::replace(&mut self.hover, h);
+        self.relight(old);
         for r in [self.hover_rect(old), self.hover_rect(h)].into_iter().flatten() {
             self.add_damage(r);
         }
@@ -919,13 +954,26 @@ impl Desktop {
     pub fn press(&mut self) -> Vec<Event> {
         let (x, y) = self.pointer;
         let mut ev = Vec::new();
-        if self.lock.is_some() {
-            return ev;
+        if self.lock.is_some() || self.setup.is_some() {
+            return self.press_card(x, y);
         }
         let hit = self.hit(x, y);
-        if self.menu_open && !matches!(hit, Hit::MenuItem(_) | Hit::Launcher) {
+        // A press anywhere else closes a right-click menu, and does nothing more.
+        if self.popup.is_some() && !matches!(hit, Hit::PopupItem(_) | Hit::Popup) {
+            self.close_popup();
+            return ev;
+        }
+        if self.panel_open && !matches!(hit, Hit::Panel | Hit::PanelItem(_) | Hit::Notice(_) | Hit::Tray) {
+            self.set_panel(false);
+            ev.push(Event::Panel(false));
+        }
+        if self.menu_open && !matches!(hit, Hit::MenuItem(_) | Hit::Menu | Hit::Launcher) {
             self.set_menu_open(false);
             ev.push(Event::MenuClosed);
+        }
+        if let Some(more) = self.overlay_press(hit) {
+            ev.extend(more);
+            return ev;
         }
         let focus = |d: &mut Self, id: u32, ev: &mut Vec<Event>| {
             d.raise(id);
@@ -936,9 +984,8 @@ impl Desktop {
         };
         match hit {
             Hit::Launcher => {
-                let open = !self.menu_open;
-                self.set_menu_open(open);
-                ev.push(if open { Event::MenuOpened } else { Event::MenuClosed });
+                let e = self.toggle_menu();
+                ev.push(e);
             }
             Hit::MenuItem(i) => {
                 self.set_menu_open(false);
@@ -990,7 +1037,8 @@ impl Desktop {
             }
             Hit::Icon(id) => {
                 let changed = self.select_icons(|ic, _| ic == id);
-                if self.is_double_click(x, y, id | 0x1000_0000) {
+                // With one click to open, the second half of a double-click out of habit does nothing.
+                if self.is_double_click(x, y, id | 0x1000_0000) != self.look.one_click {
                     ev.push(Event::IconOpened(id));
                 } else if changed {
                     ev.push(Event::Selected(self.selected_icons()));
@@ -1008,8 +1056,42 @@ impl Desktop {
                 focus(self, id, &mut ev);
                 ev.push(Event::Click(id, cx, cy));
             }
-            Hit::Taskbar => {}
+            _ => {}
         }
+        ev
+    }
+
+    /// The right button went down at the pointer: opens the menu of what is there.
+    pub fn press_right(&mut self) -> Vec<Event> {
+        let (x, y) = self.pointer;
+        if self.lock.is_some() || self.setup.is_some() {
+            return Vec::new();
+        }
+        self.close_popup();
+        let hit = self.hit(x, y);
+        let mut ev = Vec::new();
+        if self.menu_open {
+            self.set_menu_open(false);
+            ev.push(Event::MenuClosed);
+            return ev;
+        }
+        if let Hit::Title(id) | Hit::Content(id, ..) | Hit::Frame(id) = hit {
+            self.raise(id);
+            if self.focus != Some(id) {
+                self.set_focus(Some(id));
+                ev.push(Event::Focused(id));
+            }
+        }
+        if let Hit::Icon(id) = hit
+            && self.select_icons(|ic, _| ic == id)
+        {
+            ev.push(Event::Selected(self.selected_icons()));
+        }
+        if let Hit::Content(id, cx, cy) = hit {
+            ev.push(Event::Context(id, cx, cy));
+        }
+        let items: Vec<Item> = self.context(hit);
+        self.open_popup(items, x, y);
         ev
     }
 
@@ -1045,7 +1127,7 @@ impl Desktop {
     /// Alt+Tab: brings the window that has waited longest (bottom of the
     /// stack, minimised ones included) to the front. Repeating it visits them all.
     pub fn cycle(&mut self) -> Option<Event> {
-        if self.lock.is_some() {
+        if self.lock.is_some() || self.setup.is_some() {
             return None;
         }
         let top = self.windows.iter().rev().find(|w| w.state == State::Open).map(|w| w.id);
@@ -1062,9 +1144,15 @@ impl Desktop {
     /// menu and ends any drag; windows stay as they are underneath.
     pub fn show_lock(&mut self, mode: Mode) {
         self.set_menu_open(false);
+        self.set_panel(false);
+        self.close_popup();
+        self.hide_toast();
         self.drag = None;
+        self.resizing = None;
+        self.marquee = None;
         self.set_hover(Hit::Desktop);
-        self.lock = Some(Lock::new(mode));
+        self.cross(self.screen(), SCREEN_MS);
+        self.lock = Some(Lock::new(mode).with_guard(self.can_recover, self.guard));
         self.damage_all();
     }
 
@@ -1080,7 +1168,9 @@ impl Desktop {
     fn lock_do(&mut self, f: impl FnOnce(&mut Lock) -> Outcome) -> Outcome {
         let Some(l) = self.lock.as_mut() else { return Outcome::None };
         let out = f(l);
+        self.guard = l.guard();
         if out == Outcome::Close {
+            self.cross(self.screen(), SCREEN_MS);
             self.lock = None;
             self.damage_all();
         } else {
@@ -1107,12 +1197,135 @@ impl Desktop {
         });
     }
 
+    /// Shows a new recovery key on the card.
+    pub fn lock_offer_key(&mut self, key: String) {
+        self.lock_do(|l| {
+            l.offer_key(key);
+            Outcome::None
+        });
+    }
+
+    /// The answer to `Outcome::KeepKey`.
+    pub fn lock_kept(&mut self, result: Result<&str, &str>) {
+        self.lock_do(|l| {
+            l.kept(result);
+            Outcome::None
+        });
+    }
+
     /// Uptime seconds, for the wait after wrong guesses.
     pub fn lock_tick(&mut self, now: u64) {
+        self.guard.2 = now;
         let changed = self.lock.as_mut().is_some_and(|l| l.tick(now));
         if changed {
             self.add_damage(Lock::card(&self.m, self.screen()));
         }
+    }
+
+    // ---- First-run setup ----
+
+    pub fn setup_rect(&self) -> Rect {
+        let (w, h) = Setup::size(self.w, self.h, self.m.u);
+        Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
+    }
+
+    pub fn setup_shown(&self) -> bool {
+        self.setup.is_some()
+    }
+
+    /// Opens setup over the desktop.
+    pub fn show_setup(&mut self, s: Setup) {
+        self.set_menu_open(false);
+        self.set_panel(false);
+        self.close_popup();
+        self.hide_toast();
+        self.drag = None;
+        self.resizing = None;
+        self.marquee = None;
+        self.set_hover(Hit::Desktop);
+        self.cross(self.screen(), SCREEN_MS);
+        self.setup = Some(s);
+        self.paint_setup();
+        self.damage_all();
+    }
+
+    pub fn close_setup(&mut self) {
+        if self.setup.is_some() {
+            self.cross(self.screen(), 2 * SCREEN_MS);
+            self.setup = None;
+            self.setup_pic = Canvas::new(1, 1, 0);
+            self.damage_all();
+        }
+    }
+
+    fn paint_setup(&mut self) {
+        let r = self.setup_rect();
+        if let Some(s) = &self.setup {
+            if (self.setup_pic.width() as i32, self.setup_pic.height() as i32) != (r.w, r.h) {
+                self.setup_pic = Canvas::new(r.w as usize, r.h as usize, 0);
+            }
+            s.render(&mut self.setup_pic);
+            self.add_damage(r);
+        }
+    }
+
+    /// Changes setup from outside (fresh facts, new colours) and redraws it.
+    pub fn with_setup<R>(&mut self, f: impl FnOnce(&mut Setup) -> R) -> Option<R> {
+        let r = self.setup.as_mut().map(f)?;
+        self.paint_setup();
+        Some(r)
+    }
+
+    fn setup_do(&mut self, f: impl FnOnce(&mut Setup, i32, i32) -> SetupOut) -> SetupOut {
+        let r = self.setup_rect();
+        let Some(s) = self.setup.as_mut() else { return SetupOut::None };
+        let out = f(s, r.w, r.h);
+        if out == SetupOut::None {
+            return out;
+        }
+        if let SetupOut::Moved(forward) = out
+            && self.fx.motion
+        {
+            let old = core::mem::replace(&mut self.setup_pic, Canvas::new(1, 1, 0));
+            self.motion.slide = Some((old, forward, motion::Run::default()));
+        }
+        self.paint_setup();
+        out
+    }
+
+    pub fn setup_key(&mut self, k: KeyIn) -> SetupOut {
+        self.setup_do(|s, w, h| s.key(k, w, h))
+    }
+
+    pub fn setup_wheel(&mut self, rows: i32) {
+        self.setup_do(|s, w, h| if s.wheel(rows, w, h) { SetupOut::Redraw } else { SetupOut::None });
+    }
+
+    /// The pointer moved over the lock card or setup.
+    fn hover_card(&mut self, x: i32, y: i32) {
+        let screen = self.screen();
+        if let Some(l) = self.lock.as_mut() {
+            if l.hover(&self.m, screen, x, y) {
+                self.add_damage(Lock::card(&self.m, screen));
+            }
+            return;
+        }
+        let r = self.setup_rect();
+        if self.setup.as_mut().is_some_and(|s| s.hover(Some((x - r.x, y - r.y)), r.w, r.h)) {
+            self.paint_setup();
+        }
+    }
+
+    /// A press while the lock card or setup is up goes to it and nowhere else.
+    fn press_card(&mut self, x: i32, y: i32) -> Vec<Event> {
+        if self.lock.is_some() {
+            let (m, screen) = (self.m, self.screen());
+            let out = self.lock_do(|l| l.click(&m, screen, x, y).unwrap_or(Outcome::None));
+            return if out == Outcome::None { Vec::new() } else { alloc::vec![Event::Lock(out)] };
+        }
+        let r = self.setup_rect();
+        let out = if r.contains(x, y) { self.setup_do(|s, w, h| s.click(x - r.x, y - r.y, w, h)) } else { SetupOut::None };
+        if matches!(out, SetupOut::None | SetupOut::Redraw) { Vec::new() } else { alloc::vec![Event::Setup(out)] }
     }
 
     // ---- Damage ----
@@ -1164,282 +1377,6 @@ impl Desktop {
             return alloc::vec![all];
         }
         rs
-    }
-
-    // ---- Drawing ----
-
-    /// Redraws `area` of the screen into `back` (a canvas the size of the screen).
-    pub fn compose(&self, back: &mut Canvas, area: Rect) {
-        let area = area.intersect(&self.screen());
-        if area.is_empty() {
-            return;
-        }
-        back.blit(&self.wallpaper, area, area.x, area.y, area);
-        if let Some(l) = &self.lock {
-            Self::darken(back, area, area, 120);
-            l.draw(back, &self.m, self.screen(), area, &self.clock, &self.date);
-            if self.pointer_rect().intersects(&area) {
-                self.draw_pointer(back, area);
-            }
-            return;
-        }
-        self.draw_icons(back, area);
-        if let Some(r) = self.marquee_rect().filter(|_| self.marquee.is_some_and(|m| m.moved)) {
-            Self::tint(back, r, area, ACCENT, 34);
-            for i in 0..self.m.u {
-                back.outline(r.inset(i), ACCENT, area);
-            }
-        }
-        for w in self.windows.iter().filter(|w| w.state == State::Open) {
-            if w.rect.union(&self.shadow(w.rect)).intersects(&area) {
-                self.draw_window(back, w, area);
-            }
-        }
-        if let Some(rs) = self.resizing {
-            let u = self.m.u;
-            for i in 0..2 * u {
-                back.outline(rs.now.inset(i), ACCENT, area);
-            }
-        }
-        if self.taskbar().intersects(&area) {
-            self.draw_taskbar(back, area);
-        }
-        if self.menu_open && self.menu_rect().union(&self.shadow(self.menu_rect())).intersects(&area) {
-            self.draw_menu(back, area);
-        }
-        if self.pointer_rect().intersects(&area) {
-            self.draw_pointer(back, area);
-        }
-    }
-
-    fn darken(back: &mut Canvas, r: Rect, clip: Rect, amount: u32) {
-        let r = r.intersect(&clip);
-        for y in r.y..r.bottom() {
-            for x in r.x..r.right() {
-                if let Some(p) = back.get(x, y) {
-                    back.put(x, y, mix(p, 0, amount));
-                }
-            }
-        }
-    }
-
-    /// Blends `color` over `r` by `amount`/255.
-    fn tint(back: &mut Canvas, r: Rect, clip: Rect, color: Color, amount: u32) {
-        let r = r.intersect(&clip);
-        for y in r.y..r.bottom() {
-            for x in r.x..r.right() {
-                if let Some(p) = back.get(x, y) {
-                    back.put(x, y, mix(p, color, amount));
-                }
-            }
-        }
-    }
-
-    fn draw_icons(&self, back: &mut Canvas, clip: Rect) {
-        const BADGES: [Color; 6] = [rgb(0x2B, 0x7A, 0x78), rgb(0x3A, 0x5F, 0xB0), rgb(0x8A, 0x5A, 0xC8), rgb(0xC0, 0x6A, 0x3A), rgb(0x4A, 0x8F, 0x4A), rgb(0x9A, 0x4A, 0x6A)];
-        let (u, ts) = (self.m.u, self.m.text);
-        for (i, icon) in self.icons.iter().enumerate() {
-            let cell = self.icon_rect(i);
-            if !cell.intersects(&clip) {
-                continue;
-            }
-            let hover = self.hover == Hit::Icon(icon.id);
-            if icon.selected {
-                back.tint_round(cell, 8 * u, ACCENT, 46, clip);
-                // The outline follows the rounded shape: a slightly larger tint ring, then the tinted inside.
-                back.tint_round(cell.inset(u), 7 * u, ACCENT, 28, clip);
-            } else if hover {
-                back.tint_round(cell, 8 * u, INK, 22, clip);
-            }
-            // The badge: a coloured square with the app's initial.
-            let side = 40 * u;
-            let badge = Rect::new(cell.x + (cell.w - side) / 2, cell.y + 5 * u, side, side);
-            let color = BADGES[icon.id as usize % BADGES.len()];
-            back.fill_round(badge, 10 * u, mix(color, 0, 90), clip);
-            back.fill_round(badge.inset(2 * u), 8 * u, color, clip);
-            // A soft highlight along the top edge of the badge.
-            back.fill_round(Rect::new(badge.x + 6 * u, badge.y + 3 * u, badge.w - 12 * u, 2 * u), u, mix(color, INK, 70), clip);
-            let initial: String = icon.label.chars().take(1).collect();
-            let big = if nova_gfx::smooth() { 3 * u } else { 4 * u };
-            back.text(badge.x + (badge.w - text_width(&initial, big)) / 2, badge.y + (badge.h - text_height(big)) / 2 + u, big, INK, &initial, clip.intersect(&badge));
-            // The label, with a dark edge so it reads on any wallpaper.
-            let label = nova_gfx::fit(&icon.label, ts, cell.w - 6 * u);
-            let lx = cell.x + (cell.w - text_width(&label, ts)) / 2;
-            let ly = badge.bottom() + 6 * u;
-            back.text(lx + u, ly + u, ts, rgb(0, 0, 0), &label, clip.intersect(&cell));
-            back.text(lx, ly, ts, INK, &label, clip.intersect(&cell));
-        }
-    }
-
-    fn draw_window(&self, back: &mut Canvas, w: &Window, clip: Rect) {
-        let u = self.m.u;
-        let focused = self.focus == Some(w.id);
-        // A maximised window fills the screen square; the others have round corners and a soft shadow.
-        let radius = if w.restore.is_some() { 0 } else { self.m.radius };
-        if radius > 0 {
-            self.cast_shadow(back, w.rect, radius, clip);
-        }
-        let corners = back.save_corners(w.rect, radius);
-
-        back.fill_clipped(w.rect, if focused { BORDER_FOCUS } else { BORDER }, clip);
-        let t = self.title_rect(w);
-        // The title bar fades from a lighter top to its base colour.
-        let (top, bottom) = if focused { (mix(TITLE_FOCUS, INK, 22), TITLE_FOCUS) } else { (mix(TITLE, INK, 10), TITLE) };
-        for row in 0..t.h {
-            back.fill_clipped(Rect::new(t.x, t.y + row, t.w, 1), mix(top, bottom, (row * 255 / t.h.max(1)) as u32), clip);
-        }
-        if focused {
-            back.fill_clipped(Rect::new(t.x, t.bottom() - u, t.w, u), mix(TITLE_FOCUS, ACCENT, 90), clip);
-        }
-        let ts = self.m.text;
-        let tx = t.x + 10 * u;
-        let ty = t.y + (t.h - text_height(ts)) / 2 + u;
-        let room = self.minimize_rect(w).x - tx - 6 * u;
-        let title = nova_gfx::fit(&w.title, ts, room);
-        back.text(tx, ty, ts, if focused { INK } else { DIM }, &title, clip.intersect(&t));
-
-        // Minimise and close buttons.
-        let base = if focused { TITLE_FOCUS } else { TITLE };
-        for (r, glyph, color, hit) in [(self.minimize_rect(w), "_", DIM, Hit::Minimize(w.id)), (self.close_rect(w), "x", if focused { DANGER } else { DIM }, Hit::Close(w.id))] {
-            let lit = self.hover == hit;
-            let (bg, color) = match (lit, glyph) {
-                (true, "x") => (DANGER, INK),
-                (true, _) => (mix(base, INK, 50), INK),
-                _ => (mix(base, INK, 18), color),
-            };
-            back.fill_round(r, 4 * u, bg, clip);
-            if glyph == "_" {
-                // Minimise: a bar in the lower middle of the button.
-                back.fill_round(Rect::new(r.x + r.w / 4, r.y + r.h * 2 / 3, r.w / 2, 2 * u), u, color, clip.intersect(&r));
-            } else {
-                let gx = r.x + (r.w - text_width(glyph, ts)) / 2;
-                let gy = r.y + (r.h - text_height(ts)) / 2;
-                back.text(gx, gy, ts, color, glyph, clip.intersect(&r));
-            }
-        }
-
-        if let Some(r) = self.maximize_rect(w) {
-            let lit = self.hover == Hit::Maximize(w.id);
-            back.fill_round(r, 4 * u, mix(base, INK, if lit { 50 } else { 18 }), clip);
-            let ink = if lit || focused { INK } else { DIM };
-            let s = r.inset(r.w / 4);
-            if w.restore.is_some() {
-                // Restore glyph: two overlapping squares.
-                let a = Rect::new(s.x + 2 * u, s.y, s.w - 2 * u, s.h - 2 * u);
-                let b2 = Rect::new(s.x, s.y + 2 * u, s.w - 2 * u, s.h - 2 * u);
-                for i in 0..u {
-                    back.outline(a.inset(i), ink, clip.intersect(&r));
-                }
-                back.fill_clipped(b2, mix(base, INK, if lit { 50 } else { 18 }), clip);
-                for i in 0..u {
-                    back.outline(b2.inset(i), ink, clip.intersect(&r));
-                }
-            } else {
-                for i in 0..u {
-                    back.outline(s.inset(i), ink, clip.intersect(&r));
-                }
-                back.fill_clipped(Rect::new(s.x, s.y, s.w, 2 * u), ink, clip.intersect(&r));
-            }
-        }
-
-        if let Some(c) = self.content_rect(w.id) {
-            back.blit(&w.content, w.content.bounds(), c.x, c.y, clip.intersect(&c));
-            if w.resizable && w.restore.is_none() {
-                // The resize grip: three dots on a diagonal in the bottom-right corner.
-                for k in 0..3 {
-                    for j in 0..=k {
-                        let gx = c.right() - 3 * u * (j + 1);
-                        let gy = c.bottom() - 3 * u * (k - j + 1);
-                        back.fill_clipped(Rect::new(gx, gy, 2 * u, 2 * u), mix(PANEL, DIM, 160), clip.intersect(&c));
-                    }
-                }
-            }
-        }
-        back.round_corners(w.rect, &corners);
-    }
-
-    fn draw_taskbar(&self, back: &mut Canvas, clip: Rect) {
-        let u = self.m.u;
-        let ts = self.m.text;
-        let bar = self.taskbar();
-        back.fill_clipped(bar, BAR, clip);
-        back.fill_clipped(Rect::new(bar.x, bar.y, bar.w, u), BAR_LINE, clip);
-
-        let l = self.launcher();
-        let launcher_bg = if self.menu_open { BUTTON_ACTIVE } else if self.hover == Hit::Launcher { BUTTON_HOVER } else { BUTTON };
-        back.fill_round(l, 6 * u, launcher_bg, clip);
-        let star_r = l.h / 2 - 4 * u;
-        let sc = (l.x + 8 * u + star_r, l.y + l.h / 2);
-        let mut star = Canvas::new((2 * star_r + 1) as usize, (2 * star_r + 1) as usize, launcher_bg);
-        star.star(star_r, star_r, star_r, ACCENT);
-        back.blit(&star, star.bounds(), sc.0 - star_r, sc.1 - star_r, clip.intersect(&l));
-        let ty = l.y + (l.h - text_height(ts)) / 2 + u;
-        back.text(sc.0 + star_r + 8 * u, ty, ts, INK, "Nova", clip.intersect(&l));
-
-        for (id, r) in self.task_buttons() {
-            let Some(w) = self.find(id) else { continue };
-            let focused = self.focus == Some(id) && w.state == State::Open;
-            let bg = if focused {
-                BUTTON_ACTIVE
-            } else if self.hover == Hit::TaskButton(id) {
-                BUTTON_HOVER
-            } else {
-                BUTTON
-            };
-            back.fill_round(r, 6 * u, bg, clip);
-            if focused {
-                back.fill_round(Rect::new(r.x + 6 * u, r.bottom() - 3 * u, r.w - 12 * u, 2 * u), u, ACCENT, clip);
-            }
-            let color = match w.state {
-                State::Minimized => DIM,
-                _ => INK,
-            };
-            let label = nova_gfx::fit(&w.title, ts, r.w - 16 * u);
-            back.text(r.x + 8 * u, ty, ts, color, &label, clip.intersect(&r));
-        }
-
-        let c = self.clock_rect();
-        let note_w = text_width(&self.note, ts);
-        let right = c.right() - 10 * u;
-        let clock_x = right - text_width(&self.clock, ts);
-        back.text(clock_x, ty, ts, INK, &self.clock, clip);
-        back.text(clock_x - 24 * u - note_w, ty, ts, DIM, &self.note, clip);
-    }
-
-    fn draw_menu(&self, back: &mut Canvas, clip: Rect) {
-        let u = self.m.u;
-        let r = self.menu_rect();
-        let rad = self.m.radius;
-        self.cast_shadow(back, r, rad, clip);
-        back.fill_round(r, rad, BORDER_FOCUS, clip);
-        back.fill_round(r.inset(u), rad - u, MENU, clip);
-        let ts = self.m.text;
-        for (i, (label, _)) in self.menu.iter().enumerate() {
-            let it = self.menu_item(i);
-            if self.hover == Hit::MenuItem(i) {
-                back.fill_round(it, 5 * u, BUTTON_HOVER, clip);
-            }
-            if i > 0 && self.hover != Hit::MenuItem(i) && self.hover != Hit::MenuItem(i - 1) {
-                back.fill_clipped(Rect::new(it.x + 6 * u, it.y, it.w - 12 * u, u), BAR_LINE, clip);
-            }
-            back.fill_clipped(Rect::new(it.x + 8 * u, it.y + it.h / 2 - 3 * u, 6 * u, 6 * u), ACCENT, clip);
-            back.text(it.x + 22 * u, it.y + (it.h - text_height(ts)) / 2 + u, ts, INK, label, clip.intersect(&it));
-        }
-    }
-
-    fn draw_pointer(&self, back: &mut Canvas, clip: Rect) {
-        let s = self.m.pointer_scale;
-        let (px, py) = self.pointer;
-        for (row, line) in ARROW.iter().enumerate() {
-            for (col, b) in line.bytes().enumerate() {
-                let c = match b {
-                    b'X' => rgb(0, 0, 0),
-                    b'.' => rgb(0xFF, 0xFF, 0xFF),
-                    _ => continue,
-                };
-                back.fill_clipped(Rect::new(px + col as i32 * s, py + row as i32 * s, s, s), c, clip);
-            }
-        }
     }
 }
 

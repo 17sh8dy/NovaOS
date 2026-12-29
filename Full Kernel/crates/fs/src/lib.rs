@@ -47,6 +47,8 @@ pub enum FsError {
     /// The on-disk structures are inconsistent.
     Corrupt,
     Unsupported,
+    /// The file belongs to the system: only the kernel's own code may open it.
+    Denied,
 }
 
 impl fmt::Display for FsError {
@@ -64,6 +66,7 @@ impl fmt::Display for FsError {
             Self::Io => "disk I/O error",
             Self::Corrupt => "file system is corrupt",
             Self::Unsupported => "not supported",
+            Self::Denied => "protected by Nova",
         })
     }
 }

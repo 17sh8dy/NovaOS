@@ -8,10 +8,10 @@
 //! answers with [`Notes::loaded`] / [`Notes::saved`].
 
 use crate::ui::{self, KeyIn};
-use crate::{ACCENT, DANGER, DIM, INK, PANEL};
+use crate::theme::Palette;
 use alloc::string::String;
 use alloc::vec::Vec;
-use nova_gfx::{Canvas, Rect, fit, mix, rgb, text_height, text_width};
+use nova_gfx::{Canvas, Face, Rect, label_fit, label_height, label_width, mix, text_height, text_width};
 
 /// What Notes needs the kernel to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,6 @@ pub const DOCUMENTS: &str = "/documents";
 pub const MAX_BYTES: usize = 256 * 1024;
 const UNDO_DEPTH: usize = 200;
 const TOOLBAR: [&str; 4] = ["New", "Open", "Save", "Save as"];
-const CURRENT_LINE: nova_gfx::Color = rgb(0x10, 0x14, 0x30);
 
 pub struct Notes {
     lines: Vec<Vec<char>>,
@@ -63,6 +62,7 @@ pub struct Notes {
     redo: Vec<Snap>,
     /// The last edit was typing a character (typing is undone a word-run at a time).
     typing: bool,
+    pub p: Palette,
     scale: i32,
     u: i32,
 }
@@ -90,6 +90,7 @@ impl Notes {
             undo: Vec::new(),
             redo: Vec::new(),
             typing: false,
+            p: Palette::default(),
             scale,
             u,
         }
@@ -426,7 +427,7 @@ impl Notes {
     }
 
     fn bar_h(&self) -> i32 {
-        text_height(self.scale) + 14 * self.u
+        label_height(Face::Strong, self.u) + 18 * self.u
     }
 
     fn gutter_w(&self) -> i32 {
@@ -465,9 +466,9 @@ impl Notes {
         let u = self.u;
         let mut x = 6 * u;
         for label in &TOOLBAR[..i] {
-            x += text_width(label, self.scale) + 20 * u + 4 * u;
+            x += label_width(Face::Strong, u, label) + 28 * u;
         }
-        Rect::new(x, 4 * u, text_width(TOOLBAR[i], self.scale) + 20 * u, self.bar_h() - 8 * u)
+        Rect::new(x, 4 * u, label_width(Face::Strong, u, TOOLBAR[i]) + 24 * u, self.bar_h() - 8 * u)
     }
 
     /// Centre of a toolbar button (for tests and logs).
@@ -514,59 +515,58 @@ impl Notes {
 
     pub fn render(&self, c: &mut Canvas) {
         let (w, h) = (c.width() as i32, c.height() as i32);
-        let (u, s) = (self.u, self.scale);
+        let (u, s, p) = (self.u, self.scale, &self.p);
         let all = c.bounds();
-        c.fill(all, PANEL);
+        c.fill(all, p.panel);
         let bh = self.bar_h();
         let bar = Rect::new(0, 0, w, bh);
-        c.fill(bar, ui::FACE_SOFT);
+        c.fill(bar, p.side);
         for (i, label) in TOOLBAR.iter().enumerate() {
-            ui::button_on(c, self.tool_rect(i), label, s, u);
+            ui::button(c, self.tool_rect(i), label, u, p.button, p.ink);
         }
         let name = self.title();
         let after = self.tool_rect(TOOLBAR.len() - 1).right() + 14 * u;
-        let name = fit(&name, s, w - after - 10 * u);
-        c.text(w - text_width(&name, s) - 10 * u, (bh - text_height(s)) / 2 + u, s, if self.modified { ACCENT } else { DIM }, &name, bar);
+        let name = label_fit(Face::Body, u, &name, w - after - 10 * u);
+        c.label(w - label_width(Face::Body, u, &name) - 12 * u, (bh - label_height(Face::Body, u)) / 2, Face::Body, u, if self.modified { p.accent_ink } else { p.dim }, &name, bar);
 
         let t = self.text_area(w, h);
         let (cw, lh) = self.cell();
         let g = Rect::new(0, t.y, t.x, t.h);
-        c.fill(g, mix(PANEL, 0, 70));
+        c.fill(g, p.side);
         for (k, i) in (self.top..self.lines.len()).take(self.visible_rows(h)).enumerate() {
             let y = t.y + k as i32 * lh;
             if i == self.row {
-                c.fill(Rect::new(t.x, y, t.w, lh), CURRENT_LINE);
+                c.fill(Rect::new(t.x, y, t.w, lh), mix(p.panel, p.accent, 22));
             }
             let num = alloc::format!("{}", i + 1);
-            c.text(t.x - text_width(&num, s) - 8 * u, y + 2 * u, s, if i == self.row { INK } else { DIM }, &num, g);
+            c.text(t.x - text_width(&num, s) - 8 * u, y + 2 * u, s, if i == self.row { p.ink } else { p.faint }, &num, g);
             let line = &self.lines[i];
             let shown: String = line.iter().skip(self.left).take(self.visible_cols(w) + 1).collect();
-            c.text(t.x + 4 * u, y + 2 * u, s, INK, &shown, t);
+            c.text(t.x + 4 * u, y + 2 * u, s, p.ink, &shown, t);
             if i == self.row && self.prompt.is_none() {
                 let cx = t.x + 4 * u + (self.col - self.left.min(self.col)) as i32 * cw;
-                c.fill_clipped(Rect::new(cx - u, y, 2 * u, lh), ACCENT, t);
+                c.fill_clipped(Rect::new(cx - u, y, 2 * u, lh), p.accent_ink, t);
             }
         }
 
         let foot = Rect::new(0, h - bh, w, bh);
-        c.fill(foot, ui::FACE_SOFT);
-        let ty = foot.y + (bh - text_height(s)) / 2 + u;
+        c.fill(foot, p.side);
+        let line = |x: i32| Rect::new(x, foot.y, (w - x - 10 * u).max(0), bh);
         match &self.prompt {
-            Some(p) => {
-                let label = if p.kind == PromptKind::SaveAs { "Save as: " } else { "Open: " };
-                c.text(10 * u, ty, s, ACCENT, label, foot);
-                let lx = 10 * u + text_width(label, s);
-                let field = fit(&p.text, s, w - lx - 30 * u);
-                c.text(lx, ty, s, INK, &field, foot);
-                c.fill_clipped(Rect::new(lx + text_width(&field, s) + u, foot.y + 5 * u, 2 * u, bh - 10 * u), ACCENT, foot);
+            Some(q) => {
+                let label = if q.kind == PromptKind::SaveAs { "Save as: " } else { "Open: " };
+                c.label_left(line(12 * u), Face::Strong, u, p.accent_ink, label, foot);
+                let lx = 12 * u + label_width(Face::Strong, u, label);
+                c.label_left(line(lx), Face::Body, u, p.ink, &q.text, foot);
+                let end = (lx + label_width(Face::Body, u, &q.text)).min(w - 12 * u);
+                c.fill_clipped(Rect::new(end + u, foot.y + 7 * u, 2 * u, bh - 14 * u), p.accent_ink, foot);
             }
             None => {
                 let pos = alloc::format!("Ln {}, Col {}   {} lines", self.row + 1, self.col + 1, self.lines.len());
-                c.text(10 * u, ty, s, DIM, &pos, foot);
+                c.label_left(line(12 * u), Face::Small, u, p.dim, &pos, foot);
                 let msg = if self.status.is_empty() { "Ctrl+S save  Ctrl+O open  Ctrl+Z undo" } else { &self.status };
-                let x = 10 * u + text_width(&pos, s) + 24 * u;
-                let msg = fit(msg, s, w - x - 10 * u);
-                c.text(x, ty, s, if self.status_error { DANGER } else { DIM }, &msg, foot);
+                let x = 12 * u + label_width(Face::Small, u, &pos) + 24 * u;
+                c.label_left(line(x), Face::Small, u, if self.status_error { p.danger } else { p.dim }, msg, foot);
             }
         }
     }

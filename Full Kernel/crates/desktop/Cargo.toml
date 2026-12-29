@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 nova-gfx = { path = "../gfx" }
+nova-auth = { path = "../auth" }

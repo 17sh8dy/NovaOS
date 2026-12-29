@@ -606,8 +606,8 @@ pub fn self_test(cpus: usize) -> Result<SelfTest, &'static str> {
 
     // 1. Many short threads: spawn, run, join; their stacks must be reused.
     let sum = Arc::new(AtomicU64::new(0));
-    let mut created_after_wave = [0usize; 2];
-    for wave in created_after_wave.iter_mut() {
+    let created_before = stats().stacks_created;
+    for _ in 0..2 {
         let handles: Vec<JoinHandle> = (0..64u64)
             .map(|i| {
                 let sum = sum.clone();
@@ -620,17 +620,16 @@ pub fn self_test(cpus: usize) -> Result<SelfTest, &'static str> {
         for h in handles {
             h.join();
         }
-        *wave = stats().stacks_created;
     }
     if sum.load(Ordering::SeqCst) != 2 * (64 * 65 / 2) {
         return Err("short threads did not all run exactly once");
     }
-    // A thread is "finished" (what join waits for) a moment before its stack is back in
-    // the pool: that happens when its CPU has switched away. So up to one stack per other
-    // CPU can still be in transit when the second wave starts. Real non-reuse would
-    // create about 64 new stacks.
+    // How many of a wave's 64 threads are alive at once depends on timing, so either wave may be the
+    // one that needs the most stacks. With reuse, both together need at most 64, plus one per other CPU:
+    // a thread is "finished" (what join waits for) a moment before its CPU has switched away and its
+    // stack is back in the pool. Without reuse they would create 128.
     let in_transit = cpus.saturating_sub(1);
-    if created_after_wave[1] > created_after_wave[0] + (8 + in_transit).min(56) {
+    if stats().stacks_created - created_before > 64 + (8 + in_transit).min(56) {
         return Err("dead threads' stacks are not being reused");
     }
 

@@ -79,7 +79,8 @@ Later: USB hubs and storage, networking, GPU, real-hardware testing on a USB sti
 * The desktop has **icons** for Terminal, Files, Notes, Calculator, Settings and System down the left side. Click one to
   select it; click the wallpaper to clear; **drag a rubber band** over the wallpaper to select every icon it touches
   (in any direction; the selection follows the band live); **double-click** an icon to open its app. A double-click on a
-  window's **title bar** maximises or restores it (resizable windows).
+  window's **title bar** maximises or restores it (resizable windows). Settings > Desktop & taskbar > **Click once to
+  open** (`one_click = on`, off by default) makes one click enough for icons and for folders in Files.
 * `crates/desktop/src/lib.rs`: `set_icons`, `Hit::Icon`, a `Marquee` that starts only on bare wallpaper (never over a
   window, never while locked) and counts as a drag after 3 px, `Event::IconOpened` / `Event::Selected`, double-click
   timing from the kernel's clock (450 ms, 6 px). Damage stays small: moving the band repaints only its neighbourhood
@@ -134,6 +135,25 @@ in steps, each tested in QEMU:
 * Gaps: no text selection/clipboard in Notes; no double-click (to maximise or open); windows can't be
   resized from the left/top edges; the time zone has no daylight saving.
 
+## Accounts and first-run setup (2026-12-28)
+
+* **Setup:** Welcome, Browser, Apps, Personalize (with a preview), Tips, Account, Ready. It is drawn over the desktop and
+  takes the keyboard, so nothing typed there reaches the shell. With a password set it waits behind the lock screen.
+* **Password:** at least 8 characters, typed twice, show/hide, a strength hint; the stored record is unchanged (stage 11).
+  New records go to a `~` copy first, so a power cut leaves the old or the new one. **A damaged password file locks the
+  desktop**: the recovery key or a password built into the kernel opens it.
+* **Recovery key:** 24 characters from an alphabet without look-alikes (120 random bits), shown once. It counts only after
+  one of its groups has been typed back; then its salted PBKDF2 record is saved. Using it lets you set a new password,
+  nothing else, and wrong keys wait longer and longer like wrong passwords. Making a new one needs the password.
+* **NovaOS ID:** a version 4 UUID in `/system/account`, made once and never replaced, not even when the file is damaged.
+  It is a name: no code accepts it instead of a password.
+* **Random numbers** (`kernel/src/entropy.rs`): RDRAND put through SHA-256 with timing. Without RDRAND (QEMU's default CPU)
+  only the timing of interrupts, keys and the clock is left, which nobody has measured: treat such keys as weaker.
+* **Secrets in memory** are overwritten after use; the test searches the guest's whole RAM for them.
+* **What this does not protect against:** the disk is not encrypted and has no real permissions, so whoever can read or
+  write it from another system can read the files, or delete the password file. A restart resets the waiting time after
+  wrong guesses. There is one account, without separate administrator rights.
+
 ## Stage 11 notes: login and desktop polish
 
 * **`crates/auth`** (5 host tests, published vectors): SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256 and the
@@ -160,7 +180,7 @@ in steps, each tested in QEMU:
   typed commands never reach the shell, wrong passwords refused and counted, unlock, `lock`, Ctrl+Alt+L,
   `passwd` (wrong current refused, change saved, old one refused, new one works), `/system/password` holds a
   record, no password in the log; saves `login_locked.png`.
-* Gaps: one user (no user names); any program can read `/system/password` (no file permissions yet; it is a
+* Gaps: one user (no user names); no real file permissions (since 2026-12-28 `/system/password` itself is refused to programs; it is a
   salted, slow hash); no time zone on the lock clock (the CMOS RTC is usually UTC); no idle auto-lock.
 
 ## Stage 10b notes: the shell as a user program

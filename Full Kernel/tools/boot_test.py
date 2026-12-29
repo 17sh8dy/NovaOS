@@ -118,6 +118,26 @@ def ppm_to_png(ppm: bytes) -> bytes:
             + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
 
 
+def skip_setup(qmp, serial) -> str | None:
+    """First-run setup covers the desktop of a new installation: put it off with Esc, as a person can.
+    (tools/first_run_test.py goes through it properly.) Does nothing if it is not there."""
+    end = time.time() + 30
+    while "desktop: ready" not in read_log(serial):
+        if time.time() > end:
+            return "the desktop never said it was ready"
+        time.sleep(0.1)
+    if "setup: shown" not in read_log(serial):
+        return None
+    press(qmp, "esc")
+    end = time.time() + 10
+    while time.time() < end:
+        if "setup: put off" in read_log(serial):
+            time.sleep(0.6)  # the desktop fades in
+            return None
+        time.sleep(0.1)
+    return "Esc did not put first-run setup off"
+
+
 def mouse_test(qmp, serial, start=(640, 400), move=(100, 50)) -> str | None:
     """Drives the guest's PS/2 mouse through QEMU's input layer and checks the
     kernel saw it. Returns None on success or a description of what failed."""
@@ -159,7 +179,7 @@ def mouse_test(qmp, serial, start=(640, 400), move=(100, 50)) -> str | None:
     return None
 
 
-QCODES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", "\b": "backspace"}
+QCODES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", "=": "equal", "\b": "backspace"}
 
 
 def press(qmp, qcode, shift=False):
@@ -175,7 +195,7 @@ def press(qmp, qcode, shift=False):
     time.sleep(0.04)
 
 
-SHIFTED = {"|": "backslash", "&": "7", "_": "minus", "!": "1", ":": "semicolon", "*": "8", "+": "equal"}
+SHIFTED = {"|": "backslash", "&": "7", "_": "minus", "!": "1", ":": "semicolon", "*": "8", "+": "equal", "~": "grave_accent"}
 
 
 def type_text(qmp, text):
@@ -563,6 +583,8 @@ def login_test(qmp, serial, password) -> str | None:
         return "the second wrong password was not counted"
     if not attempt(password, r"login: unlocked"):
         return "the right password did not unlock"
+    if (err := skip_setup(qmp, serial)):
+        return err
     type_text(qmp, "echo after login\n")
     if not wait_for(r"con: after login"):
         return "the shell did not get keys after unlocking"
@@ -604,8 +626,8 @@ def login_test(qmp, serial, password) -> str | None:
     if not attempt(new, r"login: unlocked"):
         return "the new password did not unlock"
     type_text(qmp, "cat /system/password\n")
-    if not wait_for(r"con: nova-pbkdf2-sha256\$100000\$[0-9a-f]{32}\$[0-9a-f]{64}"):
-        return "/system/password does not hold a PBKDF2 record"
+    if not wait_for(r"con: cat: /system/password: permission denied"):
+        return "/system/password can be read from the shell"
     if password in log().replace("--login", "") or new in log():
         return "a password appeared in the log"
     return None
@@ -996,9 +1018,11 @@ def apps_test(qmp, serial) -> str | None:
         if not wait_new(r"wm: Notes resized: content \d+x\d+\n", before):
             return "the maximise button did not restore Notes"
 
-        # ---- Settings: next wallpaper, saved in /system/settings.
+        # ---- Settings: another wallpaper, saved in /system/settings.
         launch("Settings")
-        p = point(r"settings: controls: wallpaper next at \((\d+), (\d+)\)")
+        p = point(r"settings: controls: .*?Ocean at \((\d+), (\d+)\)")
+        if not p:
+            return "Settings did not log where the Ocean wallpaper is"
         click(*p)
         if not wait_for(r"settings: lock after 10 min, UTC\+00:00, 24-hour clock, wallpaper Ocean"):
             return "the wallpaper button did not change the setting"
@@ -1454,6 +1478,11 @@ def main() -> int:
             if ok and text in read_log(serial):
                 ok = False
                 reason = f"the log contains {text!r}, which this build must not print"
+
+        if ok and (opts.mouse or opts.shell or opts.nsh or opts.user or opts.desktop or opts.apps or opts.usb or opts.net or opts.disk_phase):
+            if (problem := skip_setup(qmp, serial)):
+                ok = False
+                reason = f"setup test: {problem}"
 
         if ok and opts.mouse and not opts.expect:
             problem = mouse_test(qmp, serial)

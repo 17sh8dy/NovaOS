@@ -223,15 +223,15 @@ fn compose_draws_windows_in_order() {
     let t1 = d.window(1).unwrap().rect;
     // The title bar fades from a lighter top to its base colour, so compare brightness, not exact colours.
     let lum = |c: u32| (c >> 16 & 0xFF) + (c >> 8 & 0xFF) + (c & 0xFF);
-    let (f_top, f_low) = (back.get(t2.x + 60, t2.y + 2).unwrap(), back.get(t2.x + 60, t2.y + 12).unwrap());
-    let (u_top, u_low) = (back.get(t1.x + 60, t1.y + 2).unwrap(), back.get(t1.x + 60, t1.y + 12).unwrap());
+    let (f_top, f_low) = (back.get(t2.x + 130, t2.y + 2).unwrap(), back.get(t2.x + 150, t2.y + 28).unwrap());
+    let (u_top, u_low) = (back.get(t1.x + 130, t1.y + 2).unwrap(), back.get(t1.x + 130, t1.y + 28).unwrap());
     assert!(lum(f_top) > lum(f_low), "the title bar is lighter at the top");
     assert!(lum(f_low) > lum(u_low), "the focused title bar is brighter than an unfocused one");
     assert!(lum(u_top) >= lum(u_low));
     // Round corners: the very corner pixel of a window shows what is under it, not the frame.
-    assert_ne!(back.get(t2.x, t2.y), Some(BORDER_FOCUS), "the window's corner is rounded off");
+    assert_ne!(back.get(t2.x, t2.y), Some(d.p.border_focus), "the window's corner is rounded off");
     // Taskbar.
-    assert_eq!(back.get(W as i32 - 2, H as i32 - 2), Some(BAR));
+    assert_eq!(back.get(W as i32 - 2, H as i32 - 2), Some(d.p.bar));
     // Pointer: black tip.
     assert_eq!(back.get(790, 10), Some(0));
     // Shadow: darker than the wallpaper right of window 2.
@@ -369,8 +369,8 @@ fn buttons_light_up_under_the_pointer() {
     assert!(dmg.iter().any(|r| r.intersect(&close) == close), "the close button is repainted");
     let mut lit = Canvas::new(W, H, 0);
     d.compose(&mut lit, d.screen());
-    assert_eq!(lit.get(close.x + 1, close.y + 1), Some(DANGER));
-    assert_ne!(before.get(close.x + 1, close.y + 1), Some(DANGER));
+    assert_eq!(lit.get(close.x + 1, close.y + 1), Some(d.p.danger));
+    assert_ne!(before.get(close.x + 1, close.y + 1), Some(d.p.danger));
     // Moving within the same button repaints only the pointer.
     d.pointer_moved(cx + 1, cy);
     let ptr = d.take_damage().iter().fold(Rect::default(), |a, r| a.union(r));
@@ -606,6 +606,26 @@ fn double_click_opens_an_icon_but_only_when_quick_close_and_on_the_same_one() {
 }
 
 #[test]
+fn one_click_opens_an_icon_when_set_and_a_double_click_opens_it_only_once() {
+    let mut d = icon_desk();
+    let (x0, y0) = center(d.icon_rect(0));
+    let (x1, y1) = center(d.icon_rect(1));
+    d.set_time(1000);
+    assert!(!press_at(&mut d, x0, y0).contains(&Event::IconOpened(10)), "off by default");
+    d.release();
+    d.apply_look(&Settings { one_click: true, ..Settings::default() }, 12);
+    d.set_time(5000);
+    assert_eq!(press_at(&mut d, x0, y0), vec![Event::IconOpened(10)]);
+    d.release();
+    d.set_time(5200);
+    assert_eq!(press_at(&mut d, x0, y0), vec![], "the second half of a double-click");
+    d.release();
+    d.set_time(5300);
+    assert_eq!(press_at(&mut d, x1, y1), vec![Event::IconOpened(11)], "another icon opens at once");
+    d.release();
+}
+
+#[test]
 fn double_clicking_a_title_bar_maximises_and_restores() {
     let mut d = icon_desk();
     d.set_resizable(1, true);
@@ -671,4 +691,308 @@ fn moving_the_marquee_repaints_only_its_neighbourhood() {
     d.pointer_moved(570, 345);
     let dmg = d.take_damage().iter().fold(Rect::default(), |a, r| a.union(r));
     assert!(dmg.w < 200 && dmg.h < 150, "{dmg:?}: far less than the whole screen");
+}
+
+// ---- Launcher search, menus, notifications ----
+
+/// The real launcher entries, with motion as asked.
+fn full_desk(motion: bool) -> Desktop {
+    let mut d = Desktop::new(1280, 800, "test");
+    for id in [catalog::TERMINAL, catalog::FILES] {
+        d.add_window(id, catalog::name(id), (400, 260), (200 + 60 * id as i32, 60 + 40 * id as i32), GREEN);
+        d.set_resizable(id, true);
+    }
+    d.set_menu(catalog::APPS.iter().map(|a| (String::from(a.name), a.id)).chain([(String::from("Lock"), catalog::LOCK), (String::from("Restart"), catalog::RESTART)]).collect());
+    d.set_icons(catalog::APPS.iter().map(|a| (a.id, String::from(a.name))).collect());
+    d.set_clock("12:34");
+    d.apply_look(&Settings { reduce_motion: !motion, ..Settings::default() }, 12);
+    d.take_damage();
+    d
+}
+
+fn whole_and_pieces_agree(d: &Desktop, what: &str) {
+    let (w, h) = (d.width(), d.height());
+    let mut whole = Canvas::new(w as usize, h as usize, 0);
+    d.compose(&mut whole, d.screen());
+    let mut pieces = Canvas::new(w as usize, h as usize, 0);
+    for y in (0..h).step_by(83) {
+        for x in (0..w).step_by(127) {
+            d.compose(&mut pieces, Rect::new(x, y, 127, 83));
+        }
+    }
+    assert!(whole.pixels() == pieces.pixels(), "{what}: drawing in pieces gives the same picture");
+}
+
+#[test]
+fn the_launcher_finds_apps_by_typing() {
+    let mut d = full_desk(false);
+    assert_eq!(d.toggle_menu(), Event::MenuOpened);
+    let r = d.menu_rect();
+    for i in 0..d.menu().len() {
+        assert_eq!(r.intersect(&d.menu_item(i)), d.menu_item(i), "entry {i} is inside");
+        assert!(!d.menu_item(i).is_empty());
+    }
+    for c in "cal".chars() {
+        assert!(d.overlay_key(KeyIn::Char(c)).is_empty());
+    }
+    assert_eq!(d.menu_apps().len(), 1);
+    assert!(d.menu_item(0).is_empty(), "what does not match is gone");
+    assert_eq!(d.overlay_key(KeyIn::Enter), vec![Event::MenuChose(catalog::CALC)]);
+    assert!(!d.overlay_open());
+    // Esc clears the search first, then closes; arrows move.
+    d.toggle_menu();
+    d.overlay_key(KeyIn::Char('z'));
+    d.overlay_key(KeyIn::Char('z'));
+    assert!(d.menu_apps().is_empty());
+    assert!(d.overlay_key(KeyIn::Enter).is_empty(), "nothing to open");
+    whole_and_pieces_agree(&d, "an empty search");
+    assert!(d.overlay_key(KeyIn::Escape).is_empty());
+    d.overlay_key(KeyIn::Right);
+    d.overlay_key(KeyIn::Right);
+    whole_and_pieces_agree(&d, "the launcher");
+    assert_eq!(d.overlay_key(KeyIn::Enter), vec![Event::MenuChose(catalog::FILES)]);
+    d.toggle_menu();
+    assert_eq!(d.overlay_key(KeyIn::Escape), vec![Event::MenuClosed]);
+}
+
+#[test]
+fn right_click_menus_do_what_they_say() {
+    let mut d = full_desk(false);
+    let label = |d: &Desktop, want: &str| d.popup_items().unwrap().into_iter().find(|(l, _)| l == want).unwrap_or_else(|| panic!("no {want}")).1;
+    // The wallpaper's menu opens Settings; it fits even in the far corner.
+    d.pointer_moved(1270, 700);
+    d.press_right();
+    let all = d.popup.as_ref().unwrap().rect;
+    assert_eq!(d.screen().intersect(&all), all);
+    whole_and_pieces_agree(&d, "a right-click menu");
+    let (x, y) = center(label(&d, "Personalize"));
+    assert_eq!(click(&mut d, x, y), vec![Event::Command(Cmd::Settings(settings::Cat::Personal))]);
+    assert!(d.popup_items().is_none());
+    // A title bar's menu closes the window; entries that make no sense are off.
+    let (x, y) = center(d.chrome(catalog::FILES).unwrap().0);
+    d.pointer_moved(x, y);
+    d.press_right();
+    let (x, y) = center(label(&d, "Restore"));
+    assert_eq!(d.hit(x, y), Hit::Popup, "nothing to restore");
+    let (x, y) = center(label(&d, "Close"));
+    assert_eq!(click(&mut d, x, y), vec![Event::Closed(catalog::FILES)]);
+    // An icon's menu can take it off the desktop.
+    let (x, y) = center(d.icon_rect(2));
+    d.pointer_moved(x, y);
+    assert!(d.press_right().contains(&Event::Selected(vec![catalog::NOTES])));
+    let (x, y) = center(label(&d, "Remove from desktop"));
+    assert_eq!(click(&mut d, x, y), vec![Event::Command(Cmd::Set(settings::SetAct::Flip(settings::Key::AppIcon(2))))]);
+    // Inside an app the app decides; a click elsewhere only closes the menu.
+    let c = d.content_rect(catalog::TERMINAL).unwrap();
+    d.pointer_moved(c.x + 5, c.y + 6);
+    assert!(d.press_right().contains(&Event::Context(catalog::TERMINAL, 5, 6)));
+    d.open_popup(vec![Item::new(nova_gfx::Icon::Info, "x", Cmd::App(7))], 500, 500);
+    assert_eq!(d.overlay_key(KeyIn::Down), vec![]);
+    assert_eq!(d.overlay_key(KeyIn::Enter), vec![Event::Command(Cmd::App(7))]);
+    d.open_popup(vec![Item::new(nova_gfx::Icon::Info, "x", Cmd::App(7))], 500, 500);
+    assert!(click(&mut d, 1200, 100).is_empty() && d.popup_items().is_none());
+}
+
+#[test]
+fn notifications_pop_up_wait_and_are_listed() {
+    let note = |t: &str| Notice::new(nova_gfx::Icon::Info, overlay::Tone::Info, t, "Some more words about it", Some(Cmd::Setup));
+    let mut d = full_desk(false);
+    d.animate(1000);
+    d.notify(note("One"));
+    let (x, y) = center(d.toast_rect());
+    assert_eq!(d.hit(x, y), Hit::Toast);
+    whole_and_pieces_agree(&d, "a notification");
+    d.animate(8000);
+    assert_eq!(d.hit(x, y), Hit::Desktop, "gone after a while");
+    assert_eq!(d.notices().len(), 1, "but not lost");
+    // The tray opens the panel, which lists it; clicking it acts.
+    let (tx, ty) = center(d.tray());
+    assert_eq!(click(&mut d, tx, ty), vec![Event::Panel(true)]);
+    whole_and_pieces_agree(&d, "the panel");
+    let (nx, ny) = center(d.notice_rect(0));
+    assert_eq!(click(&mut d, nx, ny), vec![Event::Command(Cmd::Setup)]);
+    assert!(!d.panel_is_open());
+    // The same news twice is one entry; quiet mode lists without popping up; a locked screen shows nothing.
+    d.notify(note("One"));
+    assert_eq!(d.notices().len(), 1);
+    d.hide_toast();
+    d.apply_look(&Settings { notify: false, reduce_motion: true, ..Settings::default() }, 12);
+    d.notify(note("Two"));
+    assert!(d.toast_until.is_none() && d.unread);
+    d.apply_look(&Settings { reduce_motion: true, ..Settings::default() }, 12);
+    d.show_lock(Mode::Unlock);
+    d.notify(note("Three"));
+    assert!(d.toast_until.is_none());
+    d.lock = None;
+    d.withdraw("Three");
+    click(&mut d, tx, ty);
+    let clear = d.panel_widgets().iter().position(|w| w.act == Cmd::ClearNotices).unwrap();
+    let (x, y) = d.panel_widgets()[clear].center();
+    click(&mut d, x, y);
+    assert!(d.notices().is_empty() && d.panel_is_open());
+    whole_and_pieces_agree(&d, "the empty panel");
+}
+
+#[test]
+fn quick_settings_ask_the_kernel() {
+    let mut d = full_desk(false);
+    let (tx, ty) = center(d.tray());
+    click(&mut d, tx, ty);
+    let (x, y) = d.panel_widgets()[0].center();
+    assert_eq!(click(&mut d, x, y), vec![Event::Command(Cmd::Set(settings::SetAct::Pick(settings::Key::Appearance, 1)))]);
+    assert!(d.panel_is_open(), "it stays open for the next change");
+}
+
+// ---- Motion and looks ----
+
+/// Runs the frame loop until nothing moves; returns how many frames were drawn.
+fn play(d: &mut Desktop, back: &mut Canvas, from: u64) -> usize {
+    let mut frames = 0;
+    let mut t = from;
+    while d.animating() {
+        d.render(back);
+        d.animate(t);
+        frames += 1;
+        t += 10;
+        assert!(t < from + 5000, "an animation has to end");
+    }
+    d.render(back);
+    frames
+}
+
+#[test]
+fn animations_end_in_exactly_the_still_picture() {
+    let mut d = full_desk(true);
+    let mut back = Canvas::new(1280, 800, 0);
+    let mut t = 10_000;
+    let mut step = |d: &mut Desktop, what: &str| {
+        assert!(d.animating(), "{what} moves");
+        let frames = play(d, &mut back, t);
+        t += 5000;
+        assert!(frames > 5, "{what}: {frames} frames");
+        let mut still = Canvas::new(1280, 800, 0);
+        d.scene(&mut still, d.screen());
+        assert!(back.pixels() == still.pixels(), "{what} leaves nothing behind");
+    };
+    step(&mut d, "the first look");
+    d.minimize(catalog::FILES);
+    step(&mut d, "minimising");
+    d.show(catalog::FILES);
+    step(&mut d, "restoring");
+    d.toggle_maximize(catalog::FILES);
+    step(&mut d, "maximising");
+    d.toggle_maximize(catalog::FILES);
+    step(&mut d, "un-maximising");
+    d.close(catalog::FILES);
+    step(&mut d, "closing");
+    d.toggle_menu();
+    step(&mut d, "the launcher");
+    d.overlay_key(KeyIn::Escape);
+    step(&mut d, "closing the launcher");
+    d.notify(Notice::new(nova_gfx::Icon::Info, overlay::Tone::Good, "Hi", "there", None));
+    step(&mut d, "a notification");
+    d.pointer_moved(30, 780);
+    step(&mut d, "lighting up a button");
+    let s = Settings { appearance: settings::Appearance::Light, wallpaper: 6, ..Settings::default() };
+    assert!(d.apply_look(&s, 12));
+    step(&mut d, "another theme");
+    d.show_setup(Setup::new(s.clone(), settings::Facts::default(), d.p, 0, 1));
+    step(&mut d, "setup");
+    assert_eq!(d.setup_key(KeyIn::Enter), SetupOut::Moved(true));
+    step(&mut d, "the next page");
+    d.show_lock(Mode::Create);
+    step(&mut d, "the password card");
+    d.lock_key(LockKey::Escape);
+    step(&mut d, "closing the card");
+    d.close_setup();
+    step(&mut d, "the way to the desktop");
+    d.show_lock(Mode::Unlock);
+    step(&mut d, "locking");
+}
+
+#[test]
+fn a_frame_in_the_middle_of_things_composes_the_same_in_pieces() {
+    let mut d = full_desk(true);
+    let mut back = Canvas::new(1280, 800, 0);
+    play(&mut d, &mut back, 1000);
+    d.minimize(catalog::FILES);
+    d.toggle_menu();
+    d.render(&mut back);
+    for t in [9000, 9060] {
+        d.animate(t);
+    }
+    assert!(d.animating());
+    whole_and_pieces_agree(&d, "half way");
+}
+
+#[test]
+fn without_motion_everything_is_instant() {
+    for s in [Settings { reduce_motion: true, ..Settings::default() }, Settings { perf: theme::Perf::Performance, ..Settings::default() }] {
+        let mut d = full_desk(true);
+        d.apply_look(&s, 12);
+        d.minimize(catalog::FILES);
+        d.toggle_menu();
+        d.show_lock(Mode::Create);
+        d.lock_key(LockKey::Escape);
+        assert!(!d.animating(), "{s:?}");
+    }
+    let mut fast = full_desk(false);
+    fast.apply_look(&Settings { perf: theme::Perf::Performance, ..Settings::default() }, 12);
+    assert!(fast.blur.is_none(), "no memory or time spent on a blurred wallpaper");
+    assert_eq!(fast.shadow(Rect::new(10, 10, 50, 50)), Rect::new(10, 10, 50, 50));
+}
+
+#[test]
+fn locking_never_shows_the_desktop_again_and_carries_the_wait() {
+    let mut d = full_desk(false);
+    let c = d.content_rect(catalog::FILES).unwrap();
+    d.show_lock(Mode::Unlock);
+    d.lock_tick(100);
+    for _ in 0..3 {
+        assert!(matches!(d.lock_key(LockKey::Enter), Outcome::Check(_)));
+        d.lock_checked(false);
+    }
+    assert_eq!(d.lock_state().unwrap().wait_left(), 5);
+    let mut back = Canvas::new(1280, 800, 0);
+    d.compose(&mut back, d.screen());
+    assert_ne!(back.get(c.x + 100, c.y + 60), Some(GREEN));
+    assert!(d.press_right().is_empty() && !d.overlay_open());
+    // Another card later on still has to wait.
+    d.lock = None;
+    d.show_lock(Mode::Change);
+    assert_eq!(d.lock_state().unwrap().wait_left(), 5);
+}
+
+#[test]
+fn the_taskbar_holds_any_number_of_windows() {
+    for center in [false, true] {
+        for labels in [false, true] {
+            let mut d = full_desk(false);
+            d.apply_look(&Settings { taskbar_center: center, taskbar_labels: labels, reduce_motion: true, ..Settings::default() }, 12);
+            for id in 20..40 {
+                d.add_window(id, "Another window", (100, 80), (300, 300), RED);
+                let (buttons, tray) = (d.task_buttons(), d.tray());
+                let all: Vec<Rect> = core::iter::once(d.launcher()).chain(buttons.iter().map(|b| b.1)).collect();
+                assert!(all.windows(2).all(|w| w[0].right() <= w[1].x), "in a row");
+                assert!(all.last().unwrap().right() <= tray.x && all[0].x >= 0, "clear of the tray");
+                assert!(all.iter().all(|r| r.w > 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_pointer_can_be_put_and_lifted_without_a_trace() {
+    let mut d = full_desk(false);
+    let mut back = Canvas::new(1280, 800, 0);
+    d.render(&mut back);
+    for (x, y) in [(600, 400), (1275, 795)] {
+        d.pointer_moved(x, y);
+        d.render(&mut back);
+        let before = back.copy_rect(back.bounds());
+        let under = d.put_pointer(&mut back);
+        assert_eq!(back.get(x, y), Some(0));
+        d.lift_pointer(&mut back, &under);
+        assert!(back.pixels() == before.pixels());
+    }
 }

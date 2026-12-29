@@ -8,6 +8,38 @@ detail; this page is the orientation + current state.
 Machine-specific details (the signing machine's address, drive letters, which PC) are NOT in git (public
 repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignored). Read it too.
 
+## 2026-12-28: first-run setup, accounts, one design for everything
+
+All emulator tests pass, and the user tried it out before it was committed (2026-12-29). A `-NoDisks -Safe 30` build was
+put on the stick; what the ASUS showed is not recorded here yet: ask the user.
+
+* **First-run setup** (`crates/desktop/src/setup.rs`, `kernel/src/desktop.rs`): seven pages over the desktop on a new
+  installation. The page and "done" live in `/system/setup`, every choice goes straight into `/system/settings`, so a
+  power cut loses nothing. "Set up later" (or Esc) leaves a notification; Settings > About and the `setup` command
+  open it again. **On a RAM root (`-NoDisks`) it comes up at every start**: build a stick with `-SkipSetup` to avoid that.
+* **Accounts** (`crates/auth/src/account.rs`, `kernel/src/auth.rs`, `kernel/src/entropy.rs`): password, 24-character
+  recovery key (only its salted hash is kept), NovaOS ID (a random UUID; it opens nothing). Details and limits in
+  `docs/ROADMAP.md`, "Accounts and first-run setup". Shell: `account`, `setup`, `passwd`, `lock`.
+* **Guarded files:** `/system/password`, `/system/recovery`, `/system/account` (and their `~` copies) are refused to the
+  shell, programs and Files (`Vfs::guard`). This is not a permission system and the disk is not encrypted.
+* **Look:** `crates/desktop/src/theme.rs` (dark/light/auto, six accents), `ui.rs` (shared widgets), `motion.rs`
+  (animations), `overlay.rs` (launcher with search, right-click menus, notifications, quick settings). Text is Inter,
+  icons are Lucide, both drawn ahead of time by `tools/make_ui_art.py` into `crates/gfx/*.bin`; licences in
+  `crates/gfx/NOTICE-FONT.txt`. The Terminal, Notes and previews keep the fixed-width font.
+* **Click once to open** (Settings > Desktop & taskbar, also under Accessibility and in setup; `one_click` in
+  `/system/settings`, off by default): one click opens desktop icons and folders in Files. The second half of a
+  habitual double-click is ignored; title bars still take a double-click to maximise.
+* **Scheduler self-test:** it could stop the boot with "dead threads' stacks are not being reused" when the PC was busy,
+  because it assumed two waves of threads overlap equally. It now limits both waves together (without reuse: 128 stacks,
+  limit 64 plus a few). No scheduling code changed.
+* **Performance modes** (Settings > Performance): Balanced (default), Performance (no animations, shadows or blur),
+  Quality (wider shadows, more frames). Measure with `cargo run --release -p nova-desktop --example bench -- performance`;
+  draw every screen to files with `--example shots -- DIR`.
+* **Browsers:** none exists for Nova yet and nothing pretends otherwise. A browser is found when a file
+  `/system/browsers/NAME` holds the path of a program that exists.
+* **Tests:** `python tools/first_run_test.py` (five boots of one disk, about 80 s). The other emulator tests put setup
+  off with Esc first. Set `NOVA_BUILD` to a folder with its own copy of `esp` to run several at the same time.
+
 ## 2026-12-16: the network works on the ASUS (Realtek), https confirmed on real hardware
 
 * `selftest` on the ASUS: router ping, DNS, ping 1.1.1.1, `http://example.com` and `https://example.com` (TLS 1.3 with
@@ -165,7 +197,7 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
 
 * `tools\build.ps1` builds into `build\esp`. Switches: `-NoDisks` (SATA/NVMe drivers never start; use for
   real hardware), `-Safe 30` or `-Safe '30,90,45'` (QUOTE it: unquoted `3,8,6` becomes an array), `-Fault KIND`
-  (deliberate fault for tests), `-X2Apic`, `-ApPage 70`.
+  (deliberate fault for tests), `-X2Apic`, `-ApPage 70`, `-SkipSetup` (no first-run setup by itself).
 * `tools\run.ps1` runs it in a QEMU window. `tools\test.ps1` = the whole suite (about 25 minutes).
 * **Always finish by running `tools\build.ps1` with no switches** so `build\esp` is a normal kernel again.
 * QEMU: use WHPX (`tools/qemu.py` already does). TCG crashes on this PC. If the user has a QEMU window
@@ -173,7 +205,7 @@ repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignor
 
 ## First real boot (what is planned)
 
-1. Build `tools\build.ps1 -NoDisks -Safe 30`.
+1. Build `tools\build.ps1 -NoDisks -Safe 30` (add `-SkipSetup` unless first-run setup is what you want to see).
 2. Sign NovaBoot on a Linux machine (`tools/secureboot/make-key.sh`, `make-stick.sh`; Windows has no
    `sbsign`). The MOK private key lives only on that Linux machine, never in git, chat or on the stick.
 3. Copy `build\secureboot-esp` to a FAT USB stick (copy, don't format an unknown stick without asking).

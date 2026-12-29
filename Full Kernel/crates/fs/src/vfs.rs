@@ -33,6 +33,9 @@ pub struct MountInfo {
 
 pub struct Vfs {
     mounts: Vec<Mount>,
+    /// Files only [`Vfs::trusted`] code may open, create or remove.
+    guarded: Vec<Vec<String>>,
+    trusted: bool,
 }
 
 impl Default for Vfs {
@@ -43,7 +46,34 @@ impl Default for Vfs {
 
 impl Vfs {
     pub const fn new() -> Self {
-        Self { mounts: Vec::new() }
+        Self { mounts: Vec::new(), guarded: Vec::new(), trusted: false }
+    }
+
+    /// Protects a file: from now on everybody but [`Vfs::trusted`] code gets `Denied` when opening, creating or
+    /// removing it (whatever spelling of the path is used). It still shows in listings and `stat`.
+    pub fn guard(&mut self, path: &str) {
+        if let Ok(c) = components(path)
+            && !self.guarded.contains(&c)
+        {
+            self.guarded.push(c);
+        }
+    }
+
+    /// Runs `f` with the guarded files open to it: for the kernel's own account code.
+    pub fn trusted<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let before = core::mem::replace(&mut self.trusted, true);
+        let r = f(self);
+        self.trusted = before;
+        r
+    }
+
+    fn check_guard(&self, comps: &[String]) -> Result<()> {
+        if !self.trusted && self.guarded.iter().any(|g| g == comps) { Err(FsError::Denied) } else { Ok(()) }
+    }
+
+    /// Is `path` a guarded file, or a folder with one inside?
+    pub fn holds_guarded(&self, path: &str) -> bool {
+        components(path).is_ok_and(|c| self.guarded.iter().any(|g| g.starts_with(&c)))
     }
 
     /// Mounts `fs` at `path`. The root (`/`) must be mounted first; other
@@ -113,6 +143,7 @@ impl Vfs {
     /// Looks up `path`.
     pub fn resolve(&mut self, path: &str) -> Result<Handle> {
         let comps = components(path)?;
+        self.check_guard(&comps)?;
         self.walk(&comps)
     }
 
@@ -129,7 +160,7 @@ impl Vfs {
     }
 
     pub fn stat(&mut self, path: &str) -> Result<Stat> {
-        let h = self.resolve(path)?;
+        let h = self.walk(&components(path)?)?;
         self.stat_handle(&h)
     }
 
@@ -139,6 +170,7 @@ impl Vfs {
 
     /// Creates an empty file or directory; `Exists` if the name is taken.
     pub fn create(&mut self, path: &str, kind: NodeKind) -> Result<Handle> {
+        self.check_guard(&components(path)?)?;
         let (dir, name) = self.parent(path)?;
         let node = self.mounts[dir.mount].fs.create(dir.node, &name, kind)?;
         Ok(Handle { mount: dir.mount, node, kind })
@@ -151,6 +183,7 @@ impl Vfs {
     /// Removes a file or an empty directory (not a mount point).
     pub fn remove(&mut self, path: &str) -> Result<()> {
         let comps = components(path)?;
+        self.check_guard(&comps)?;
         if self.mounts.iter().any(|m| m.comps == comps) {
             return Err(FsError::InvalidArgument);
         }
@@ -247,6 +280,29 @@ mod tests {
 
     fn names(v: &mut Vfs, path: &str) -> Vec<String> {
         v.readdir(path).unwrap().into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn guarded_files_open_only_for_trusted_code() {
+        let mut v = vfs();
+        v.mkdir("/system").unwrap();
+        v.guard("/system/password");
+        v.trusted(|v| v.write_file("/system/password", b"hash")).unwrap();
+        for path in ["/system/password", "/system/../system/password", "//system/./password"] {
+            assert_eq!(v.read_file(path), Err(FsError::Denied), "{path}");
+            assert_eq!(v.write_file(path, b"x"), Err(FsError::Denied), "{path}");
+            assert_eq!(v.resolve(path), Err(FsError::Denied), "{path}");
+            assert_eq!(v.remove(path), Err(FsError::Denied), "{path}");
+            assert_eq!(v.create(path, NodeKind::File), Err(FsError::Denied), "{path}");
+        }
+        // It can still be seen, and its folder cannot be carried off with it.
+        assert_eq!(v.stat("/system/password").unwrap().size, 4);
+        assert!(names(&mut v, "/system").contains(&String::from("password")));
+        assert!(v.holds_guarded("/system") && v.holds_guarded("/system/password") && !v.holds_guarded("/tmp"));
+        assert!(crate::trash::trash(&mut v, "/system").is_err());
+        assert!(crate::trash::trash(&mut v, "/system/password").is_err());
+        assert_eq!(v.trusted(|v| v.read_file("/system/password")).unwrap(), b"hash");
+        assert_eq!(v.read_file("/system/password"), Err(FsError::Denied), "trust ends with the call");
     }
 
     #[test]

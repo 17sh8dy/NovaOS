@@ -41,6 +41,8 @@ pub enum Key {
     PageDown,
     Insert,
     Delete,
+    /// Either Windows key.
+    Super,
     /// A numeric-keypad navigation key (set 1 make code); a digit while NumLock is on.
     Keypad(u8),
     /// A scancode we don't know.
@@ -203,6 +205,7 @@ fn extended(code: u8) -> Option<Key> {
         0x51 => Key::PageDown,
         0x52 => Key::Insert,
         0x53 => Key::Delete,
+        0x5B | 0x5C => Key::Super,
         _ => return None,
     })
 }
@@ -273,6 +276,8 @@ pub struct Keyboard {
     ctrl_r: bool,
     alt_l: bool,
     alt_r: bool,
+    /// The Windows key is down: a held key repeats, but must count once.
+    super_down: bool,
     pub caps_lock: bool,
     pub num_lock: bool,
 }
@@ -285,7 +290,7 @@ impl Default for Keyboard {
 
 impl Keyboard {
     pub const fn new() -> Self {
-        Self { shift_l: false, shift_r: false, ctrl_l: false, ctrl_r: false, alt_l: false, alt_r: false, caps_lock: false, num_lock: true }
+        Self { shift_l: false, shift_r: false, ctrl_l: false, ctrl_r: false, alt_l: false, alt_r: false, super_down: false, caps_lock: false, num_lock: true }
     }
 
     pub fn shift(&self) -> bool {
@@ -311,6 +316,10 @@ impl Keyboard {
             Key::CapsLock if ev.pressed => self.caps_lock = !self.caps_lock,
             Key::NumLock if ev.pressed => self.num_lock = !self.num_lock,
             Key::CapsLock | Key::NumLock | Key::ScrollLock => {}
+            Key::Super => {
+                let again = core::mem::replace(&mut self.super_down, ev.pressed);
+                return (ev.pressed && !again).then(|| self.input(Action::Key(Key::Super)));
+            }
             _ if !ev.pressed => {}
             Key::Keypad(code) => {
                 return if self.num_lock && !self.shift() {
@@ -421,6 +430,12 @@ mod tests {
         assert!(s[0].ctrl && !s[0].alt);
         let s = type_bytes(&[0x38, 0x1E]); // alt+a
         assert!(s[0].alt);
+    }
+
+    #[test]
+    fn the_windows_key_counts_once_while_held() {
+        let s = type_bytes(&[0xE0, 0x5B, 0xE0, 0x5B, 0xE0, 0x5B, 0xE0, 0xDB, 0xE0, 0x5C, 0xE0, 0xDC]);
+        assert_eq!(s.iter().map(|i| i.action).collect::<Vec<_>>(), [Action::Key(Key::Super); 2]);
     }
 
     #[test]

@@ -3,14 +3,12 @@
 //! data ([`Request`]); the kernel reads the file system and hands the answers
 //! back, so all of this is testable on the host.
 
-use crate::{ACCENT, DANGER, DIM, INK, PANEL};
+use crate::theme::Palette;
+use crate::ui::{self, Kind, Widget};
+use crate::{DOUBLE_CLICK_MS, DOUBLE_CLICK_PX};
 use alloc::string::String;
 use alloc::vec::Vec;
-use nova_gfx::{Canvas, Rect, fit, mix, rgb, text_height, text_width};
-
-const HEADER: nova_gfx::Color = rgb(0x12, 0x16, 0x34);
-const SELECTED: nova_gfx::Color = rgb(0x1E, 0x3A, 0x4A);
-const RULE: nova_gfx::Color = rgb(0x23, 0x29, 0x58);
+use nova_gfx::{Canvas, Face, Icon, Rect, icon_side, label_fit, label_height, label_width, text_height};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -107,6 +105,15 @@ pub struct FilesView {
     forward: Vec<String>,
     /// The next listing comes from the back/forward buttons: do not record it as a new step.
     jumping: bool,
+    pub p: Palette,
+    /// Rows closer together (Settings).
+    pub compact: bool,
+    /// One click opens a folder (Settings).
+    pub one_click: bool,
+    /// The kernel's clock in milliseconds, set before clicks.
+    pub now_ms: u64,
+    /// When and where one click last opened something.
+    opened: Option<(u64, i32, i32)>,
     scale: i32,
     u: i32,
 }
@@ -116,20 +123,24 @@ pub const PREVIEW_BYTES: usize = 4096;
 
 impl FilesView {
     pub fn new(scale: i32, u: i32) -> Self {
-        Self { path: String::from("/"), entries: Vec::new(), selected: 0, scroll: 0, error: None, preview_name: String::new(), preview: Vec::new(), back: Vec::new(), forward: Vec::new(), jumping: false, scale, u }
+        Self { path: String::from("/"), entries: Vec::new(), selected: 0, scroll: 0, error: None, preview_name: String::new(), preview: Vec::new(), back: Vec::new(), forward: Vec::new(), jumping: false, p: Palette::default(), compact: false, one_click: false, now_ms: 0, opened: None, scale, u }
     }
 
     fn row_h(&self) -> i32 {
-        text_height(self.scale) + 8 * self.u
+        label_height(Face::Body, self.u) + if self.compact { 6 } else { 14 } * self.u
     }
 
     fn header(&self, w: i32) -> Rect {
-        Rect::new(0, 0, w, self.row_h() + 6 * self.u)
+        Rect::new(0, 0, w, 46 * self.u)
+    }
+
+    fn foot_h(&self) -> i32 {
+        30 * self.u
     }
 
     fn list_area(&self, w: i32, h: i32) -> Rect {
         let top = self.header(w).bottom();
-        Rect::new(0, top, w * 3 / 5, h - top - self.row_h())
+        Rect::new(0, top, w * 3 / 5, h - top - self.foot_h())
     }
 
     fn preview_area(&self, w: i32, h: i32) -> Rect {
@@ -223,7 +234,7 @@ impl FilesView {
         Some(Request::List(p))
     }
 
-    fn in_trash(&self) -> bool {
+    pub fn in_trash(&self) -> bool {
         self.path == TRASH
     }
 
@@ -248,24 +259,33 @@ impl FilesView {
         Some(Request::Restore(e.name.clone()))
     }
 
-    fn buttons(&self, w: i32) -> Vec<(Btn, Rect, &'static str)> {
-        let (u, s) = (self.u, self.scale);
-        let hdr = self.header(w);
-        let (y, h) = (hdr.y + 4 * u, hdr.h - 8 * u);
-        let mut out = Vec::new();
-        let mut x = 6 * u;
-        for (b, label) in [(Btn::Back, "<"), (Btn::Forward, ">"), (Btn::Up, "Up")] {
-            let bw = text_width(label, s) + 18 * u;
-            out.push((b, Rect::new(x, y, bw, h), label));
-            x += bw + 4 * u;
+    fn enabled(&self, b: Btn) -> bool {
+        match b {
+            Btn::Back => self.can_go_back(),
+            Btn::Forward => self.can_go_forward(),
+            Btn::Up => self.path != "/",
+            Btn::Delete | Btn::Restore => self.entries.get(self.selected).is_some_and(|e| e.name != ".."),
+            Btn::Empty => self.entries.iter().any(|e| e.name != ".."),
         }
-        let mut right = w - 6 * u;
-        let set: &[(Btn, &'static str)] = if self.in_trash() { &[(Btn::Empty, "Empty bin"), (Btn::Restore, "Restore")] } else { &[(Btn::Delete, "Delete")] };
-        for &(b, label) in set {
-            let bw = text_width(label, s) + 18 * u;
+    }
+
+    fn buttons(&self, w: i32) -> Vec<Widget<Btn>> {
+        let u = self.u;
+        let hdr = self.header(w);
+        let (y, h) = (hdr.y + 6 * u, hdr.h - 12 * u);
+        let mut out = Vec::new();
+        let mut x = 8 * u;
+        for (b, icon) in [(Btn::Back, Icon::ArrowLeft), (Btn::Forward, Icon::ArrowRight), (Btn::Up, Icon::ArrowUp)] {
+            out.push(Widget::new(Rect::new(x, y, h, h), Kind::Quiet, "", b).icon(icon).enabled(self.enabled(b)));
+            x += h + 2 * u;
+        }
+        let mut right = w - 8 * u;
+        let set: &[(Btn, &'static str, Icon)] = if self.in_trash() { &[(Btn::Empty, "Empty bin", Icon::Trash2), (Btn::Restore, "Restore", Icon::Undo2)] } else { &[(Btn::Delete, "Delete", Icon::Trash2)] };
+        for &(b, label, icon) in set {
+            let bw = ui::button_w(u, label, true);
             right -= bw;
-            out.push((b, Rect::new(right, y, bw, h), label));
-            right -= 4 * u;
+            out.push(Widget::new(Rect::new(right, y, bw, h), if b == Btn::Empty { Kind::Danger } else { Kind::Button }, label, b).icon(icon).enabled(self.enabled(b)));
+            right -= 6 * u;
         }
         out
     }
@@ -292,7 +312,7 @@ impl FilesView {
             "restore" => Btn::Restore,
             _ => Btn::Empty,
         };
-        self.buttons(w).into_iter().find(|(b, ..)| *b == want).map(|(_, r, _)| (r.x + r.w / 2, r.y + r.h / 2))
+        self.buttons(w).into_iter().find(|b| b.act == want).map(|b| b.center())
     }
 
     fn select(&mut self, i: usize, h: i32) -> Option<Request> {
@@ -329,10 +349,11 @@ impl FilesView {
     }
 
     /// A click at (x, y) in a `w` x `h` content area: selects a row; clicking
-    /// the selected row again opens it.
+    /// the selected row again opens it. With [`FilesView::one_click`] the first click opens it.
     pub fn click(&mut self, x: i32, y: i32, w: i32, h: i32) -> Option<Request> {
         if self.header(w).contains(x, y) {
-            let hit = self.buttons(w).into_iter().find(|(_, r, _)| r.contains(x, y)).map(|(b, ..)| b)?;
+            let buttons = self.buttons(w);
+            let hit = buttons[ui::at(&buttons, x, y)?].act;
             return self.press(hit);
         }
         let l = self.list_area(w, h);
@@ -343,11 +364,26 @@ impl FilesView {
         if i >= self.entries.len() {
             return None;
         }
-        if i == self.selected {
+        if self.one_click {
+            // The second half of a double-click out of habit must not open what the new folder shows there.
+            if self.opened.take().is_some_and(|(t, ox, oy)| self.now_ms.saturating_sub(t) <= DOUBLE_CLICK_MS && (x - ox).abs() <= DOUBLE_CLICK_PX && (y - oy).abs() <= DOUBLE_CLICK_PX) {
+                return None;
+            }
+            self.opened = Some((self.now_ms, x, y));
+            self.select(i, h);
+            self.open()
+        } else if i == self.selected {
             self.open()
         } else {
             self.select(i, h)
         }
+    }
+
+    /// Selects the row under (x, y) without opening it (a right-click).
+    pub fn point_at(&mut self, x: i32, y: i32, w: i32, h: i32) -> Option<Request> {
+        let l = self.list_area(w, h);
+        let i = self.scroll + ((y - l.y) / self.row_h()).max(0) as usize;
+        if !l.contains(x, y) || i >= self.entries.len() || i == self.selected { None } else { self.select(i, h) }
     }
 
     pub fn key(&mut self, nav: Nav, h: i32) -> Option<Request> {
@@ -379,105 +415,112 @@ impl FilesView {
 
     pub fn render(&self, c: &mut Canvas) {
         let (w, h) = (c.width() as i32, c.height() as i32);
-        let (u, s) = (self.u, self.scale);
+        let (u, s, p) = (self.u, self.scale, &self.p);
         let all = c.bounds();
-        c.fill(all, PANEL);
+        c.fill(all, p.panel);
         let hdr = self.header(w);
-        c.fill(hdr, HEADER);
-        let ty = |r: Rect| r.y + (r.h - text_height(s)) / 2 + u;
+        c.fill(hdr, p.side);
         let buttons = self.buttons(w);
-        for (b, r, label) in &buttons {
-            let enabled = match b {
-                Btn::Back => self.can_go_back(),
-                Btn::Forward => self.can_go_forward(),
-                Btn::Up => self.path != "/",
-                Btn::Delete | Btn::Restore => self.entries.get(self.selected).is_some_and(|e| e.name != ".."),
-                Btn::Empty => self.entries.iter().any(|e| e.name != ".."),
-            };
-            c.fill_round(*r, 4 * u, if enabled { mix(HEADER, INK, 18) } else { mix(HEADER, INK, 7) }, hdr);
-            let tx = r.x + (r.w - text_width(label, s)) / 2;
-            c.text(tx, ty(*r), s, if enabled { INK } else { DIM }, label, hdr);
+        for b in &buttons {
+            ui::draw(c, b, p, u, 0, false, hdr);
         }
-        let left = buttons.iter().filter(|(b, ..)| matches!(b, Btn::Back | Btn::Forward | Btn::Up)).map(|(_, r, _)| r.right()).max().unwrap_or(0) + 10 * u;
-        let right = buttons.iter().filter(|(b, ..)| !matches!(b, Btn::Back | Btn::Forward | Btn::Up)).map(|(_, r, _)| r.x).min().unwrap_or(w) - 10 * u;
-        let title = if self.in_trash() { String::from("Recycle Bin") } else { self.path.clone() };
-        c.text(left, ty(hdr), s, ACCENT, &fit(&title, s, (right - left).max(0)), hdr);
+        // The folder, between the two groups of buttons, in a field of its own.
+        let left = buttons[2].rect.right() + 8 * u;
+        let right = buttons[3..].iter().map(|b| b.rect.x).min().unwrap_or(w) - 8 * u;
+        let place = Rect::new(left, hdr.y + 7 * u, (right - left).max(0), hdr.h - 14 * u);
+        c.fill_round(place, 8 * u, p.field, hdr);
+        c.ring(place, 8 * u, u, p.edge, hdr);
+        let (icon, title) = if self.in_trash() { (Icon::Trash2, "Recycle Bin") } else { (Icon::FolderOpen, self.path.as_str()) };
+        let is = icon_side(18, u);
+        c.icon(place.x + 10 * u, place.y + (place.h - is) / 2, icon, 18, u, p.accent_ink, place);
+        c.label_left(Rect::new(place.x + 18 * u + is, place.y, place.w - 26 * u - is, place.h), Face::Body, u, p.ink, title, place);
 
         let l = self.list_area(w, h);
         let rh = self.row_h();
         if let Some(e) = &self.error {
-            c.text(l.x + 10 * u, l.y + 8 * u, s, DANGER, &fit(e, s, l.w - 20 * u), l);
+            c.label_left(Rect::new(l.x + 14 * u, l.bottom() - 30 * u, l.w - 28 * u, 30 * u), Face::Body, u, p.danger, e, l);
         }
-        for (row, (i, e)) in self.entries.iter().enumerate().skip(self.scroll).take(self.visible_rows(h)).map(|(i, e)| (i - self.scroll, (i, e))) {
+        for (row, (i, e)) in self.entries.iter().enumerate().skip(self.scroll).take(self.visible_rows(h)).enumerate() {
             let r = Rect::new(l.x, l.y + row as i32 * rh, l.w, rh);
-            if i == self.selected {
-                c.fill(r, SELECTED);
-                c.fill(Rect::new(r.x, r.y, 3 * u, r.h), ACCENT);
+            let on = i == self.selected;
+            if on {
+                c.fill(r, p.selected);
+                c.fill(Rect::new(r.x, r.y, 3 * u, r.h), p.accent);
             }
-            let (label, color) = if e.dir { (alloc::format!("{}/", e.name), ACCENT) } else { (e.name.clone(), INK) };
+            let icon = if e.name == ".." { Icon::Undo2 } else if e.dir { Icon::Folder } else { Icon::FileText };
+            c.icon(r.x + 14 * u, r.y + (rh - is) / 2, icon, 18, u, if e.dir { p.accent_ink } else { p.dim }, r);
+            let name = if e.name == ".." { "Up one folder" } else { e.name.as_str() };
             let size = if e.dir { String::new() } else { size_text(e.size) };
-            let sw = text_width(&size, s);
-            c.text(r.x + 12 * u, ty(r), s, color, &fit(&label, s, r.w - sw - 30 * u), r);
-            c.text(r.right() - sw - 10 * u, ty(r), s, DIM, &size, r);
+            let sw = label_width(Face::Small, u, &size);
+            let x = r.x + 24 * u + is;
+            c.label_left(Rect::new(x, r.y, r.right() - x - sw - 24 * u, rh), Face::Body, u, if e.name == ".." { p.dim } else { p.ink }, name, r);
+            c.label_left(Rect::new(r.right() - sw - 14 * u, r.y, sw + u, rh), Face::Small, u, p.dim, &size, r);
+        }
+        if self.error.is_none() && self.entries.iter().all(|e| e.name == "..") {
+            let mid = Rect::new(l.x, l.y + l.h * 2 / 5, l.w, 34 * u);
+            c.icon_center(mid, if self.in_trash() { Icon::Trash2 } else { Icon::FolderOpen }, 32, u, p.faint, l);
+            c.label_center(mid.offset(0, 38 * u), Face::Strong, u, p.ink, if self.in_trash() { "The Recycle Bin is empty" } else { "This folder is empty" }, l);
         }
         if self.entries.len() > self.visible_rows(h) {
             // A scroll indicator.
             let total = self.entries.len() as i32;
-            let bar_h = (l.h * self.visible_rows(h) as i32 / total).max(6 * u);
+            let bar_h = (l.h * self.visible_rows(h) as i32 / total).max(12 * u);
             let y = l.y + (l.h - bar_h) * self.scroll as i32 / (total - self.visible_rows(h) as i32).max(1);
-            c.fill(Rect::new(l.right() - 3 * u, y, 2 * u, bar_h), DIM);
+            c.fill_round(Rect::new(l.right() - 6 * u, y + 2 * u, 4 * u, bar_h - 4 * u), 2 * u, p.edge, l);
         }
 
-        let p = self.preview_area(w, h);
-        c.fill(Rect::new(p.x - u, p.y, u, p.h), RULE);
-        c.fill(p, mix(PANEL, 0, 60));
+        let v = self.preview_area(w, h);
+        c.fill(v, p.side);
+        c.fill(Rect::new(v.x - u, v.y, u, v.h), p.edge);
         if self.preview_name.is_empty() {
-            c.text(p.x + 10 * u, p.y + 8 * u, s, DIM, &fit("Select a file to preview it", s, p.w - 20 * u), p);
+            let mid = Rect::new(v.x, v.y + v.h * 2 / 5, v.w, 34 * u);
+            c.icon_center(mid, Icon::Eye, 32, u, p.faint, v);
+            c.label_center(mid.offset(0, 38 * u), Face::Small, u, p.dim, "Select a file to preview it", v);
         } else {
-            c.text(p.x + 10 * u, p.y + 8 * u, s, ACCENT, &fit(&self.preview_name, s, p.w - 20 * u), p);
+            c.label(v.x + 14 * u, v.y + 10 * u, Face::Strong, u, p.ink, &label_fit(Face::Strong, u, &self.preview_name, v.w - 28 * u), v);
             let lh = text_height(s) + 2 * u;
             // Long lines wrap at the pane's width.
-            let per_line = ((p.w - 20 * u) / nova_gfx::cell_size(s).0).max(1) as usize;
+            let per_line = ((v.w - 28 * u) / nova_gfx::cell_size(s).0).max(1) as usize;
             let rows = self.preview.iter().flat_map(|line| {
                 let chars: Vec<char> = line.chars().collect();
                 let n = chars.len().div_ceil(per_line).max(1);
                 (0..n).map(move |i| chars[(i * per_line).min(chars.len())..((i + 1) * per_line).min(chars.len())].iter().collect::<String>())
             });
             for (k, row) in rows.enumerate() {
-                let y = p.y + 8 * u + (k as i32 + 1) * lh + 4 * u;
-                if y + lh > p.bottom() {
+                let y = v.y + 18 * u + label_height(Face::Strong, u) + k as i32 * lh;
+                if y + lh > v.bottom() {
                     break;
                 }
-                c.text(p.x + 10 * u, y, s, INK, &row, p);
+                c.text(v.x + 14 * u, y, s, p.ink, &row, v);
             }
         }
 
-        let foot = Rect::new(0, h - rh, w, rh);
-        c.fill(foot, HEADER);
-        let items = self.entries.iter().filter(|e| e.name != "..").count();
-        let help = if self.in_trash() {
-            alloc::format!("{items} item(s)   R restore")
-        } else {
-            alloc::format!("{items} item(s)   Enter open   Del bin")
-        };
-        c.text(10 * u, ty(foot), s, DIM, &fit(&help, s, w - 20 * u), foot);
+        let foot = Rect::new(0, h - self.foot_h(), w, self.foot_h());
+        c.fill(foot, p.side);
+        c.fill(Rect::new(0, foot.y, w, u), p.edge);
+        let n = self.entries.iter().filter(|e| e.name != "..").count();
+        let help = if self.in_trash() { "R restores the selected item" } else { "Enter opens \u{00B7} Ctrl+E edits in Notes \u{00B7} Del moves to the bin" };
+        let text = alloc::format!("{n} item{}   {help}", if n == 1 { "" } else { "s" });
+        c.label_left(Rect::new(14 * u, foot.y, w - 28 * u, foot.h), Face::Small, u, p.dim, &text, foot);
     }
 }
 
-/// A simple "label: value" page (the System window).
-pub fn render_info(c: &mut Canvas, scale: i32, u: i32, lines: &[(String, String)]) {
+/// A "label: value" page (the System window). Lines without a label are headings; what does not fit is left out.
+pub fn render_info(c: &mut Canvas, p: &Palette, u: i32, lines: &[(String, String)]) {
     let all = c.bounds();
-    c.fill(all, PANEL);
-    let lh = text_height(scale) + 6 * u;
-    let label_w = lines.iter().map(|(l, _)| text_width(l, scale)).max().unwrap_or(0) + 24 * u;
-    for (i, (label, value)) in lines.iter().enumerate() {
-        let y = 12 * u + i as i32 * lh;
+    c.fill(all, p.panel);
+    let lh = label_height(Face::Body, u) + 7 * u;
+    let label_w = lines.iter().map(|(l, _)| label_width(Face::Body, u, l)).max().unwrap_or(0) + 24 * u;
+    let mut y = 14 * u;
+    for (label, value) in lines {
         if label.is_empty() {
-            c.text(14 * u, y, scale, ACCENT, value, all);
+            c.label(18 * u, y, Face::Title, u, p.ink, value, all);
+            y += label_height(Face::Title, u) + 8 * u;
             continue;
         }
-        c.text(14 * u, y, scale, DIM, label, all);
-        c.text(14 * u + label_w, y, scale, INK, &fit(value, scale, all.w - label_w - 28 * u), all);
+        c.label(18 * u, y, Face::Body, u, p.dim, label, all);
+        c.label(18 * u + label_w, y, Face::Body, u, p.ink, &label_fit(Face::Body, u, value, all.w - label_w - 36 * u), all);
+        y += lh;
     }
 }
 
@@ -601,6 +644,30 @@ mod tests {
     }
 
     #[test]
+    fn one_click_opens_at_once_and_a_double_click_opens_only_once() {
+        let mut v = view();
+        v.one_click = true;
+        v.now_ms = 1000;
+        let (x, y) = v.row_center(1, W, H).unwrap();
+        assert_eq!(v.click(x, y, W, H), Some(Request::List(String::from("/docs/sub"))));
+        v.set_listing("/docs/sub", Ok(vec![e("deeper", true, 0)]));
+        v.now_ms = 1200;
+        assert_eq!(v.click(x + 1, y, W, H), None, "the second half of a double-click");
+        v.now_ms = 1300;
+        assert_eq!(v.click(x, y, W, H), Some(Request::List(String::from("/docs/sub/deeper"))), "a third click counts again");
+        // Another row straight away is a click of its own; a file shows its preview.
+        let mut v = view();
+        v.one_click = true;
+        v.click(x, y, W, H);
+        let (x, y) = v.row_center(3, W, H).unwrap();
+        assert_eq!(v.click(x, y, W, H), Some(Request::Preview(String::from("/docs/b.txt"))));
+        // A right-click still only selects, so things can be deleted without opening them.
+        let (x, y) = v.row_center(1, W, H).unwrap();
+        assert_eq!(v.point_at(x, y, W, H), None);
+        assert_eq!(v.key(Nav::Delete, H), Some(Request::Trash(String::from("/docs/sub"))));
+    }
+
+    #[test]
     fn long_lists_scroll() {
         let mut v = FilesView::new(2, 1);
         v.set_listing("/", Ok((0..100).map(|i| e(&std::format!("f{i:03}"), false, 1)).collect()));
@@ -635,10 +702,10 @@ mod tests {
         let mut c = Canvas::new(W as usize, H as usize, 0);
         v.render(&mut c);
         let (_, y) = v.row_center(1, W, H).unwrap();
-        assert_eq!(c.get(1, y), Some(ACCENT), "selection marker on the left edge");
-        assert_eq!(c.get(W - 2, H - 2), Some(HEADER), "footer");
+        assert_eq!(c.get(1, y), Some(v.p.accent), "selection marker on the left edge");
+        assert_eq!(c.get(W - 2, H - 2), Some(v.p.side), "footer");
         let mut c2 = Canvas::new(300, 200, 0);
-        render_info(&mut c2, 2, 1, &[(String::new(), String::from("Nova")), (String::from("CPUs"), String::from("4"))]);
-        assert!(c2.pixels().contains(&INK));
+        render_info(&mut c2, &v.p, 1, &[(String::new(), String::from("Nova")), (String::from("CPUs"), String::from("4"))]);
+        assert!(c2.pixels().contains(&v.p.ink));
     }
 }

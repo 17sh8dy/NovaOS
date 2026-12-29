@@ -1,14 +1,16 @@
 //! The screen: the Nova desktop (`crates/desktop`) drawn into an off-screen
 //! canvas and copied to the framebuffer one damaged rectangle at a time.
 //!
-//! Three windows: **Terminal** (the shell's console: same API as before, so
-//! the shell and user programs did not change), **Files** and **System**
-//! (their data is fetched by `desktop.rs`, outside this module's lock).
+//! The Terminal window is the shell's console: same API as before, so the
+//! shell and user programs did not change. The other apps' data is fetched by
+//! `desktop.rs`, outside this module's lock.
 //!
 //! One lock (`GUI`) guards the framebuffer, the back buffer, the desktop and
 //! the console grid, because the shell thread (console text), user processes
 //! (their output) and the main thread (mouse, clock, apps) all draw. Every
-//! change records damage; [`Gui::flush`] composes and presents just that.
+//! change records damage; [`Gui::flush`] composes and presents just that. The
+//! back buffer never holds the pointer: it is drawn on for the copy and taken
+//! off again, so animations can reuse what is on screen.
 
 use crate::log::SpinLock;
 use crate::screen::Screen;
@@ -19,7 +21,8 @@ use nova_console::Grid;
 use nova_desktop::apps::FilesView;
 use nova_desktop::calc::Calculator;
 use nova_desktop::notes::Notes;
-use nova_desktop::settings::{SettingsView, THEMES};
+use nova_desktop::catalog::APPS;
+use nova_desktop::settings::{Settings, SettingsView};
 use nova_desktop::{Desktop, Event, PANEL};
 use nova_gfx::{Canvas, Color, Rect, cell_size, rgb};
 use nova_ps2::{Change, MouseEvent, Pointer};
@@ -32,21 +35,10 @@ pub const COLOR_DIM: u8 = 3;
 
 const PALETTE: [Color; 4] = [rgb(0xE8, 0xEC, 0xFF), rgb(0x6E, 0xE7, 0xD8), rgb(0xFF, 0x6B, 0x7A), rgb(0x8C, 0x94, 0xC0)];
 
-pub const TERMINAL: u32 = 1;
-pub const FILES: u32 = 2;
-pub const SYSTEM: u32 = 3;
-pub const NOTES: u32 = 4;
-pub const CALC: u32 = 5;
-pub const SETTINGS: u32 = 6;
-/// The Recycle Bin icon: opens Files on /trash (it has no window of its own).
-pub const BIN: u32 = 7;
-/// Launcher entries that are actions, not windows.
-pub const LOCK: u32 = 100;
-pub const PASSWORD: u32 = 101;
-pub const RESTART: u32 = 102;
+pub use nova_desktop::catalog::{BIN, BROWSER, CALC, FILES, LOCK, NOTES, PASSWORD, RESTART, SETTINGS, SYSTEM, TERMINAL};
 
 /// The line under the name on the wallpaper.
-pub const SUBTITLE: &str = "Full Kernel - Stage 14";
+pub const SUBTITLE: &str = "Full Kernel";
 
 pub struct Gui {
     screen: Screen,
@@ -61,8 +53,6 @@ pub struct Gui {
     pub calc: Calculator,
     pub notes: Notes,
     pub settings: SettingsView,
-    /// Font scale for app content.
-    pub scale: i32,
     pub boot_lines: Vec<(String, String)>,
 }
 
@@ -71,12 +61,23 @@ static GUI: SpinLock<Option<Gui>> = SpinLock::new(None);
 impl Gui {
     /// Composes and presents everything that changed.
     pub fn flush(&mut self) {
-        for r in self.desk.take_damage() {
-            self.desk.compose(&mut self.back, r);
-            self.screen.present(&self.back, r);
+        let changed = self.desk.render(&mut self.back);
+        if !changed.is_empty() {
+            let under = self.desk.put_pointer(&mut self.back);
+            for r in changed {
+                self.screen.present(&self.back, r);
+            }
+            self.desk.lift_pointer(&mut self.back, &under);
         }
-        // While the lock screen (or the password card) is up, no key reaches the shell.
-        crate::ps2::set_terminal_focus(self.desk.focused() == Some(TERMINAL) && self.desk.lock_shown().is_none());
+        // Keys reach the shell only when nothing covers or outranks the Terminal: never while the lock
+        // screen, the password card, setup or a menu is up.
+        crate::ps2::set_terminal_focus(self.terminal_active());
+    }
+
+    /// Does typing go to the Terminal?
+    pub fn terminal_active(&self) -> bool {
+        let d = &self.desk;
+        d.focused() == Some(TERMINAL) && d.lock_shown().is_none() && !d.setup_shown() && !d.overlay_open()
     }
 
     /// Repaints the console rows that changed (and the block cursor) into the Terminal window.
@@ -140,10 +141,47 @@ impl Gui {
         self.desk.damage_content(SETTINGS, all);
     }
 
-    /// Applies the wallpaper theme from the settings.
-    pub fn apply_theme(&mut self, theme: usize) {
-        let t = &THEMES[theme.min(THEMES.len() - 1)];
-        self.desk.set_wallpaper(t.top, t.bottom);
+    /// Draws everything with these settings (`hour` decides for the automatic theme).
+    /// Returns true if the colours changed; the System window must then be redrawn by the caller.
+    pub fn apply_look(&mut self, s: &Settings, hour: u8) -> bool {
+        if !self.desk.apply_look(s, hour) {
+            return false;
+        }
+        let p = self.desk.p;
+        self.files.p = p;
+        self.files.compact = s.compact;
+        self.files.one_click = s.one_click;
+        self.calc.p = p;
+        self.notes.p = p;
+        self.settings.p = p;
+        self.render_files();
+        self.render_calc();
+        self.render_notes();
+        self.render_settings();
+        self.desk.with_setup(|v| {
+            v.p = p;
+            v.s = s.clone();
+        });
+        true
+    }
+
+    /// The desktop icons the settings ask for, and the launcher entries. A browser is in both as soon as one
+    /// is installed.
+    pub fn set_apps(&mut self, s: &Settings, browser: Option<&str>) {
+        let mut icons: Vec<(u32, String)> = APPS.iter().enumerate().filter(|(i, _)| s.icons & 1 << i != 0).map(|(_, a)| (a.id, String::from(a.name))).collect();
+        let mut menu: Vec<(String, u32)> = APPS.iter().map(|a| (String::from(a.name), a.id)).collect();
+        if let Some(b) = browser {
+            icons.push((BROWSER, String::from(b)));
+            menu.push((String::from(b), BROWSER));
+        }
+        menu.push((String::from("Lock"), LOCK));
+        menu.push((String::from("Restart"), RESTART));
+        if self.desk.icons().iter().map(|i| (i.id, i.label.clone())).ne(icons.iter().cloned()) {
+            self.desk.set_icons(icons);
+        }
+        if self.desk.menu() != menu {
+            self.desk.set_menu(menu);
+        }
     }
 
     /// The Terminal window got a new size: the console grid follows it.
@@ -159,9 +197,9 @@ impl Gui {
 
     /// Redraws the System window with these lines.
     pub fn render_system(&mut self, lines: &[(String, String)]) {
-        let (scale, u) = (self.scale, self.desk.m.u);
+        let (p, u) = (self.desk.p, self.desk.m.u);
         let Some(c) = self.desk.content_mut(SYSTEM) else { return };
-        nova_desktop::apps::render_info(c, scale, u, lines);
+        nova_desktop::apps::render_info(c, &p, u, lines);
         let all = c.bounds();
         self.desk.damage_content(SYSTEM, all);
     }
@@ -208,8 +246,8 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
     desk.add_window(NOTES, "Untitled - Notes", (nw, nh), (90 * u, 46 * u), PANEL);
     let (cw0, ch0) = (330 * u as usize, (work.h * 66 / 100).clamp(380, 470 * u) as usize);
     desk.add_window(CALC, "Calculator", (cw0, ch0), (w as i32 - cw0 as i32 - 60 * u, 40 * u), PANEL);
-    let (sw2, sh2) = ((560 * u) as usize, (work.h * 70 / 100).max(380) as usize);
-    desk.add_window(SETTINGS, "Settings", (sw2, sh2), (w as i32 / 2 - sw2 as i32 / 2, 36 * u), PANEL);
+    let (sw2, sh2) = ((900 * u).min(w as i32 - 40 * u) as usize, (work.h * 80 / 100).clamp(380, 640 * u) as usize);
+    desk.add_window(SETTINGS, "Settings", (sw2, sh2), (w as i32 / 2 - sw2 as i32 / 2, 30 * u), PANEL);
     for id in [NOTES, CALC, SETTINGS] {
         desk.close(id);
     }
@@ -221,31 +259,11 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
     let cols = ((w as i32 * 64 / 100) / cw).max(40) as usize;
     let rows = ((work.h * 68 / 100) / ch).max(12) as usize;
     // Right of the desktop icons.
-    let (tx, ty) = (184 * u, 28 * u);
+    let (tx, ty) = (130 * u, 28 * u);
     desk.add_window(TERMINAL, "Terminal", (cols * cw as usize + 2 * pad as usize, rows * ch as usize + 2 * pad as usize), (tx, ty), PANEL);
     for id in [TERMINAL, FILES, SYSTEM, NOTES, CALC, SETTINGS] {
         desk.set_resizable(id, true);
     }
-    desk.set_icons(alloc::vec![
-        (TERMINAL, String::from("Terminal")),
-        (FILES, String::from("Files")),
-        (NOTES, String::from("Notes")),
-        (CALC, String::from("Calculator")),
-        (SETTINGS, String::from("Settings")),
-        (SYSTEM, String::from("System")),
-        (BIN, String::from("Recycle Bin")),
-    ]);
-    desk.set_menu(alloc::vec![
-        (String::from("Terminal"), TERMINAL),
-        (String::from("Files"), FILES),
-        (String::from("Notes"), NOTES),
-        (String::from("Calculator"), CALC),
-        (String::from("Settings"), SETTINGS),
-        (String::from("System"), SYSTEM),
-        (String::from("Lock"), LOCK),
-        (String::from("Restart"), RESTART),
-    ]);
-
     let boot_lines = alloc::vec![
         (String::from("Screen"), alloc::format!("{}x{}", info.framebuffer.width, info.framebuffer.height)),
         (String::from("Kernel at"), alloc::format!("{:#x}", info.kernel_virt)),
@@ -263,12 +281,12 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
         files: FilesView::new(scale, u),
         calc: Calculator::new(scale, u),
         notes: Notes::new(scale, u),
-        settings: SettingsView::new(nova_desktop::settings::Settings::default(), scale, u),
-        scale,
+        settings: SettingsView::new(Settings::default(), u),
         boot_lines,
         desk,
         screen,
     };
+    gui.set_apps(&Settings::default(), None);
     let (px, py) = (gui.pointer.x, gui.pointer.y);
     gui.desk.pointer_moved(px, py);
     // The boot log so far, then every new line, in the Terminal until the shell starts.
@@ -345,23 +363,37 @@ pub fn console_write(text: &str, color: u8) {
 }
 
 /// Applies a mouse event: moves the pointer, and presses/releases the left
-/// button on the desktop. Returns what changed, where the pointer is, and
+/// or right button on the desktop. Returns what changed, where the pointer is, and
 /// what the desktop did.
 pub fn mouse(ev: MouseEvent) -> Option<(Change, i32, i32, Vec<Event>)> {
     with(|g| {
         // Double-click timing.
-        g.desk.set_time(crate::interrupts::ticks() * 1000 / crate::interrupts::TICK_HZ as u64);
+        let now = crate::interrupts::ticks() * 1000 / crate::interrupts::TICK_HZ as u64;
+        g.desk.set_time(now);
+        g.files.now_ms = now;
         let change = g.pointer.apply(ev);
         let (x, y) = (g.pointer.x, g.pointer.y);
         let mut events = Vec::new();
         if change.moved {
             g.desk.pointer_moved(x, y);
+            // Settings lights up what is under the pointer.
+            let over = match g.desk.hit(x, y) {
+                nova_desktop::Hit::Content(SETTINGS, cx, cy) => Some((cx, cy)),
+                _ => None,
+            };
+            let (w, h) = g.content_size(SETTINGS);
+            if g.settings.hover(over, w, h) {
+                g.render_settings();
+            }
         }
         if change.pressed.left() {
             events.extend(g.desk.press());
         }
         if change.released.left() {
             events.extend(g.desk.release());
+        }
+        if change.pressed.right() {
+            events.extend(g.desk.press_right());
         }
         if events.iter().any(|e| matches!(e, Event::Focused(_) | Event::Closed(_) | Event::Minimized(_) | Event::Restored(_))) {
             g.refresh_cursor();
@@ -375,10 +407,17 @@ pub fn set_clock(text: &str) {
     with(|g| g.desk.set_clock(text));
 }
 
-/// Toggles the text cursor's blink phase and repaints its row.
+/// Moves animations on and takes down notifications whose time is up.
+pub fn animate(now_ms: u64) {
+    with(|g| g.desk.animate(now_ms));
+}
+
+/// Toggles the text cursor's blink phase and repaints its row (nothing to do while typing goes elsewhere).
 pub fn blink() {
     with(|g| {
         g.blink_on = !g.blink_on;
-        g.refresh_cursor();
+        if g.terminal_active() {
+            g.refresh_cursor();
+        }
     });
 }

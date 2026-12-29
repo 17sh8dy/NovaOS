@@ -14,21 +14,10 @@
 #![no_std]
 #![no_main]
 
-use nova_user::{CONSOLE, chdir, close, ctl, entry, errno, getcwd, pipe, print, println, readline, spawn, wait, write};
+use nova_user::{CONSOLE, chdir, close, ctl, entry, errno, error_text, getcwd, pipe, print, println, readline, spawn, wait, write};
 
 const PROMPT: &str = "nova> ";
 const MAX_STAGES: usize = 8;
-
-fn error_text(e: i64) -> &'static str {
-    match -e {
-        errno::ENOENT => "no such file or directory",
-        errno::ENOTDIR => "not a directory",
-        errno::EINVAL => "invalid argument",
-        errno::ENOMEM => "out of memory",
-        errno::EPIPE => "broken pipe",
-        _ => "error",
-    }
-}
 
 fn eprintln(text: &str) {
     write(2, text.as_bytes());

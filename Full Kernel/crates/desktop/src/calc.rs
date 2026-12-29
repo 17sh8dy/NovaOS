@@ -6,10 +6,10 @@
 //! Backspace, Esc = C, Delete = CE).
 
 use crate::ui::{self, KeyIn};
-use crate::{ACCENT, DANGER, DIM, INK, PANEL};
+use crate::theme::Palette;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use nova_gfx::{Canvas, Rect, fit, mix, text_height, text_width};
+use nova_gfx::{Canvas, Face, Rect, fit, label_fit, label_height, label_width, text_height, text_width};
 
 // ---- Exact decimals -------------------------------------------------------------------
 
@@ -215,13 +215,14 @@ pub struct Calculator {
     expr: String,
     error: Option<&'static str>,
     history: Vec<(String, Dec)>,
+    pub p: Palette,
     scale: i32,
     u: i32,
 }
 
 impl Calculator {
     pub fn new(scale: i32, u: i32) -> Self {
-        Self { cur: Dec::ZERO, typing: None, pending: None, expr: String::new(), error: None, history: Vec::new(), scale, u }
+        Self { cur: Dec::ZERO, typing: None, pending: None, expr: String::new(), error: None, history: Vec::new(), p: Palette::default(), scale, u }
     }
 
     /// What the big display shows.
@@ -484,51 +485,54 @@ impl Calculator {
 
     pub fn render(&self, c: &mut Canvas) {
         let (w, h) = (c.width() as i32, c.height() as i32);
-        let (u, s) = (self.u, self.scale);
+        let (u, s, p) = (self.u, self.scale, &self.p);
         let all = c.bounds();
-        c.fill(all, PANEL);
+        c.fill(all, p.panel);
 
         let d = self.display_rect(w);
-        c.fill(d, ui::FACE_SOFT);
-        c.text(d.right() - text_width(&fit(&self.expr, s, d.w - 16 * u), s) - 8 * u, d.y + 8 * u, s, DIM, &fit(&self.expr, s, d.w - 16 * u), d);
+        c.fill_round(d, 10 * u, p.field, all);
+        c.ring(d, 10 * u, u, p.edge, all);
+        let expr = label_fit(Face::Body, u, &self.expr, d.w - 24 * u);
+        c.label(d.right() - label_width(Face::Body, u, &expr) - 12 * u, d.y + 7 * u, Face::Body, u, p.dim, &expr, d);
         let shown = self.display();
-        let color = if self.error.is_some() { DANGER } else { INK };
+        let color = if self.error.is_some() { p.danger } else { p.ink };
         let mut big = self.big();
-        while big > s && text_width(&shown, big) > d.w - 16 * u {
+        while big > s && text_width(&shown, big) > d.w - 24 * u {
             big -= u;
         }
-        let shown = fit(&shown, big, d.w - 16 * u);
-        c.text(d.right() - text_width(&shown, big) - 8 * u, d.bottom() - text_height(big) - 6 * u, big, color, &shown, d);
+        let shown = fit(&shown, big, d.w - 24 * u);
+        c.text(d.right() - text_width(&shown, big) - 12 * u, d.bottom() - text_height(big) - 6 * u, big, color, &shown, d);
 
         for (r, row) in PAD.iter().enumerate() {
             for (col, (label, k)) in row.iter().enumerate() {
                 let rect = self.key_rect(r, col, w, h);
-                match k {
-                    CalcKey::Equals => ui::button(c, rect, label, s, u, ui::FACE_STRONG, INK),
-                    CalcKey::Digit(_) | CalcKey::Dot | CalcKey::Negate => ui::button(c, rect, label, s, u, mix(ui::FACE, INK, 14), INK),
-                    CalcKey::Op(_) => ui::button(c, rect, label, s, u, ui::FACE, ACCENT),
-                    _ => ui::button_on(c, rect, label, s, u),
-                }
+                let (face, ink) = match k {
+                    CalcKey::Equals => (p.accent, p.on_accent),
+                    CalcKey::Digit(_) | CalcKey::Dot | CalcKey::Negate => (p.card_hover, p.ink),
+                    CalcKey::Op(_) => (p.button, p.accent_ink),
+                    _ => (p.button, p.ink),
+                };
+                ui::button(c, rect, label, u, face, ink);
             }
         }
 
         let hw = self.history_w(w);
         if hw > 0 {
             let panel = Rect::new(w - hw - 4 * u, 0, hw + 4 * u, h);
-            c.fill(panel, mix(PANEL, 0, 60));
-            c.text(panel.x + 10 * u, 10 * u, s, ACCENT, "History", panel);
+            c.fill(panel, p.side);
+            c.label(panel.x + 12 * u, 8 * u, Face::Strong, u, p.ink, "History", panel);
             if self.history.is_empty() {
-                c.text(panel.x + 10 * u, 34 * u, s, DIM, &fit("No results yet", s, hw - 20 * u), panel);
+                c.label(panel.x + 12 * u, 34 * u, Face::Small, u, p.dim, "Results are kept here to reuse", panel);
             }
             for (i, (e, v)) in self.history.iter().enumerate() {
                 let r = self.history_row(i, w);
-                if r.bottom() > h {
+                if r.y > h {
                     break;
                 }
-                let e = fit(e, s, r.w - 10 * u);
-                let v = fit(&v.to_string(), s, r.w - 10 * u);
-                c.text(r.right() - text_width(&e, s), r.y + 4 * u, s, DIM, &e, r);
-                c.text(r.right() - text_width(&v, s), r.y + 8 * u + text_height(s), s, INK, &v, r);
+                let e = label_fit(Face::Small, u, e, r.w - 10 * u);
+                let v = label_fit(Face::Strong, u, &v.to_string(), r.w - 10 * u);
+                c.label(r.right() - label_width(Face::Small, u, &e), r.y + 4 * u, Face::Small, u, p.dim, &e, r);
+                c.label(r.right() - label_width(Face::Strong, u, &v), r.y + 6 * u + label_height(Face::Small, u), Face::Strong, u, p.ink, &v, r);
             }
         }
     }

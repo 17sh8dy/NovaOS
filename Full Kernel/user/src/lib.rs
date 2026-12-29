@@ -52,6 +52,7 @@ pub mod errno {
     pub const EINTR: i64 = 4;
     pub const ECHILD: i64 = 10;
     pub const ENOTDIR: i64 = 20;
+    pub const EACCES: i64 = 13;
     pub const EPIPE: i64 = 32;
     pub const EFAULT: i64 = 14;
     pub const EINVAL: i64 = 22;
@@ -351,4 +352,17 @@ macro_rules! entry {
 fn panic(info: &core::panic::PanicInfo) -> ! {
     _print(format_args!("panic: {info}\n"));
     exit(101)
+}
+
+/// What a system call's error number means, for messages to people.
+pub fn error_text(e: i64) -> &'static str {
+    match -e {
+        errno::ENOENT => "no such file or directory",
+        errno::EACCES => "permission denied",
+        errno::ENOTDIR => "not a directory",
+        errno::EINVAL => "invalid argument",
+        errno::ENOMEM => "out of memory",
+        errno::EPIPE => "broken pipe",
+        _ => "error",
+    }
 }

@@ -253,6 +253,11 @@ pub fn describe() -> Vec<String> {
     v
 }
 
+/// Is there an address? `None`: there is no network card.
+pub fn connected() -> Option<bool> {
+    NET.lock().as_ref().map(|net| net.stack.lease().is_some())
+}
+
 /// The address as text, for the System window ("not connected" if there is none).
 pub fn address_text() -> String {
     let g = NET.lock();

@@ -87,6 +87,13 @@ screen; Lock from the launcher, Ctrl+Alt+L or `lock`. Only a salted PBKDF2-SHA-2
 (lock after idle, time zone, wallpaper, password). Every window can be maximised and resized, the Terminal
 included. Nova keeps its own files in **`/system`** (settings, password, boot log) and yours in `/documents`.
 
+**First-run setup, accounts and one design — done (in QEMU).** A new installation starts with "Let's get you started":
+seven short pages for browser, desktop icons, look, tips and account. Skip it, or stop anywhere and carry on after a
+restart. The account has a password, a recovery key shown once (only a hash is kept) and a NovaOS ID that is only a
+name. Dark, light and automatic themes, six accent colours, a searching launcher, right-click menus, notifications,
+quick settings, animations with a reduced-motion switch, and three performance modes. There is no web browser yet. The
+disk is not encrypted: a password keeps people out of the desktop, not out of the disk.
+
 **Networking — done, including on a real PC.** Nova has its own network stack (Ethernet, ARP, IPv4, ICMP, UDP,
 a DHCP client, a DNS client and **TCP**), a plain-HTTP client and **HTTPS with TLS 1.3**, all written from scratch
 (the cryptography and the certificate checking too). Drivers: virtio-net for QEMU

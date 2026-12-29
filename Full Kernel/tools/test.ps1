@@ -71,6 +71,10 @@ try {
             & (Join-Path $PSScriptRoot 'build.ps1') -NoDisks
             python -I tools\boot_test.py --fresh-disk --shell --forbid 'ahci: disk' --forbid 'nvme: ' --expect 'NO-DISKS build' --expect 'no NovaFS on any disk' --expect 'shell: ready'
         }
+        Step 'no-disks build with -SkipSetup: setup stays away' {
+            & (Join-Path $PSScriptRoot 'build.ps1') -NoDisks -SkipSetup
+            python -I tools\boot_test.py --fresh-disk --shell --forbid 'setup: shown'
+        }
         # The safety net (build.ps1 -Safe): a crash, a boot that never finishes and a frozen
         # desktop each end with the machine reset (QEMU runs with -no-reboot, so a reset
         # makes it exit); a key press stops the countdown; a normal boot never trips it.
@@ -106,6 +110,7 @@ try {
     finally {
         & (Join-Path $PSScriptRoot 'build.ps1')   # back to the normal kernel
     }
+    Step 'first run: setup, power cut and resume, password, recovery key, browser, five boots' { python -I tools\first_run_test.py }
     Step 'storage 1: format, install, write files' { python -I tools\boot_test.py --fresh-disk --disk-phase 1 }
     Step 'storage 2: reboot, files persist' { python -I tools\boot_test.py --disk-phase 2 }
     Step 'NVMe 1: format, install, write files' { python -I tools\boot_test.py --fresh-disk --disk-phase 1 --disk-kind nvme }

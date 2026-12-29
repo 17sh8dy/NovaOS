@@ -30,6 +30,7 @@ mod bootlog;
 mod cpu;
 mod crash;
 mod desktop;
+mod entropy;
 mod exceptions;
 mod faults;
 mod files;
@@ -319,6 +320,8 @@ fn kmain(boot_copy: &'static BootInfo) -> ! {
         files::init(&devices);
         auth::init();
         system::init();
+        // The lock screen or first-run setup covers the desktop before anything else can be reached.
+        desktop::enter();
 
         // ---- USB keyboards and mice (xHCI) -----------------------------------
         let usb = xhci::init(&devices);

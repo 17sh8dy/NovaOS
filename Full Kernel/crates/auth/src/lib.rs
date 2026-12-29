@@ -10,6 +10,8 @@
 //! passwords give different records, and checking a guess costs `iterations`
 //! HMACs. Comparison is constant-time. The password itself is never stored.
 //!
+//! [`account`] holds what surrounds the password: the NovaOS ID, the recovery key and strength advice.
+//!
 //! Everything is host-tested against the published test vectors.
 
 #![no_std]
@@ -20,6 +22,8 @@ extern crate alloc;
 extern crate std;
 
 use alloc::string::String;
+
+pub mod account;
 
 // ---- SHA-256 ----------------------------------------------------------------------
 

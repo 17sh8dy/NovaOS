@@ -120,6 +120,8 @@ If a BitLocker recovery screen ever appears: type the saved key.
   (up to 32 TiB).
 * **Login password (`build.ps1 -Password`):** the stick's desktop starts locked. The USB keyboard works on
   the ASUS, so this is usable there; on a new PC, check the keyboard first, or the lock screen cannot be passed. Nothing is written: the password record lives inside KERNEL.ELF.
+* **First-run setup:** a `-NoDisks` stick has nowhere to remember that setup was done, so it shows it at every start
+  (Esc puts it off). Build with `-SkipSetup` to leave it out.
 * **Keyboard/mouse:** no USB hub support yet: use the rear USB ports on the
   motherboard (not front panel, monitor or dock), or a PS/2 keyboard.
 * **32 threads:** supported (limit 64).
