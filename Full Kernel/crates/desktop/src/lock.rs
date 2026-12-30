@@ -243,7 +243,7 @@ impl Lock {
         String::from(match (self.mode, self.step) {
             (Mode::Unlock, Step::Current) => "Enter your password to open Nova",
             (_, Step::Recover) => "24 letters and digits, as you wrote them down",
-            (_, Step::New | Step::Confirm) => "At least 8 characters. Longer is better",
+            (_, Step::New | Step::Confirm) => "At least 3 characters. Longer is better",
             (_, Step::ShowKey) => "The only way back in if you forget the password. Write it down now: Nova cannot show it again",
             (_, Step::ProveKey) => return alloc::format!("Type group {PROOF_GROUP} of your key, the 4 characters in its third box"),
             (Mode::Remove, _) => "Anyone at this PC can then open the desktop. Your recovery key is removed too",
@@ -406,7 +406,7 @@ impl Lock {
                 if self.field.is_empty() {
                     self.say("Type a password first", true);
                 } else if self.typed() < MIN_LEN {
-                    self.say("Use at least 8 characters", true);
+                    self.say("Use at least 3 characters", true);
                 } else {
                     let first = self.take_field();
                     self.go(Step::Confirm);
@@ -803,8 +803,8 @@ mod tests {
         assert_eq!(l.prompt(), "New password");
         assert_eq!(l.key(LockKey::Enter), Outcome::None);
         assert!(l.message().contains("Type a password"));
-        assert_eq!(enter(&mut l, "short"), Outcome::None);
-        assert!(l.message().contains("at least 8"));
+        assert_eq!(enter(&mut l, "ab"), Outcome::None);
+        assert!(l.message().contains("at least 3"));
         assert_eq!(l.prompt(), "New password");
         assert_eq!(enter(&mut l, "-enough"), Outcome::None);
         assert_eq!(l.prompt(), "Type it again");

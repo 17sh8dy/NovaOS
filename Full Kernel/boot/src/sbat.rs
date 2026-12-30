@@ -11,7 +11,7 @@
 
 /// Keep the generation (the `1` after `novaboot`) in step with security fixes.
 const SBAT: &[u8] = b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\n\
-novaboot,1,NovaOS,novaboot,0.1.0,https://github.com/17sh8dy/NovaOS\n";
+novaboot,1,NovaOS,novaboot,0.2.0,https://github.com/17sh8dy/NovaOS\n";
 
 #[used]
 #[unsafe(link_section = ".sbat")]

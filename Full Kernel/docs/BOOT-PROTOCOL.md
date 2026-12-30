@@ -1,4 +1,4 @@
-# Nova boot protocol (v1)
+# Nova boot protocol (v2)
 
 The contract between NovaBoot and the kernel. The source of truth is
 `crates/bootinfo/src/lib.rs`; this file explains it.
@@ -53,11 +53,15 @@ remapped with proper cache attributes by the kernel's memory manager.
 Every address **inside** `BootInfo` is physical: add `physical_memory_offset`.
 Check `info.is_valid()` (magic `"NOVABOOT"`, version, struct size) first.
 
+The kernel also starts from a **v1** NovaBoot, whose struct ends before `more_screens`: it then has one screen
+(`BootInfo::complete` blanks the rest). A v1 kernel does not start from a v2 NovaBoot.
+
 | Field | Meaning |
 |---|---|
 | `physical_memory_offset`, `physical_memory_mapped` | the direct map |
 | `memory_map_addr`, `memory_map_len` | `[MemoryRegion]`, sorted, same-kind neighbours merged |
 | `framebuffer` | linear 32-bit framebuffer; `addr == 0` means none. Use `Framebuffer::pack` for pixel values |
+| `more_screens` | (v2, at the end of the struct) framebuffers of up to 3 further monitors; unused ones are zero. Not necessarily mapped |
 | `kernel_phys`, `kernel_virt`, `kernel_pages` | where the kernel image is |
 | `stack_phys`, `stack_pages`, `stack_top` | the initial stack |
 | `page_table_root` | the PML4 in CR3 |

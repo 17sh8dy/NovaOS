@@ -27,7 +27,7 @@ use core::ffi::c_void;
 use core::fmt;
 use core::mem::size_of;
 use core::ptr;
-use nova_bootinfo::{self as bootinfo, BootInfo, Framebuffer, MemoryKind, MemoryRegion, layout};
+use nova_bootinfo::{self as bootinfo, BootInfo, Framebuffer, MORE_SCREENS, MemoryKind, MemoryRegion, layout};
 use nova_elf::{Elf, ElfError, PF_W, PF_X};
 use nova_paging::{self as paging, MapError, Mapper, NO_EXECUTE, Table, WRITABLE};
 use uefi::*;
@@ -185,26 +185,62 @@ impl Firmware {
         result
     }
 
-    fn framebuffer(&self) -> Framebuffer {
-        let gop: *mut GraphicsOutput = match self.locate_protocol(&GRAPHICS_OUTPUT_GUID, "graphics output") {
-            Ok(gop) => gop,
-            Err(_) => {
-                println!("Screen: no graphics output protocol; booting without a framebuffer");
-                return Framebuffer::default();
+    /// Every screen the firmware drives, the one it prefers first. Firmware that shows the same picture on
+    /// all monitors has one framebuffer for them, so they count as one screen.
+    fn screens(&self) -> [Framebuffer; 1 + MORE_SCREENS] {
+        let mut found = [Framebuffer::default(); 1 + MORE_SCREENS];
+        let mut n = 0;
+        let mut add = |gop: *mut GraphicsOutput| {
+            if let Some(f) = Self::framebuffer(gop)
+                && f.is_present()
+                && n < found.len()
+                && !found[..n].iter().any(|g| g.overlaps(&f))
+            {
+                found[n] = f;
+                n += 1;
             }
         };
-        // SAFETY: the GOP mode and info structures are owned by the firmware.
-        let (mode, info) = unsafe { (&*(*gop).mode, &*(*(*gop).mode).info) };
+        let mut any = false;
+        if let Ok(gop) = self.locate_protocol(&GRAPHICS_OUTPUT_GUID, "graphics output") {
+            any = true;
+            add(gop);
+        }
+        let (mut count, mut handles) = (0usize, ptr::null_mut::<Handle>());
+        // SAFETY: valid out-pointers; the buffer is given back below.
+        let s = unsafe { (self.bs().locate_handle_buffer)(BY_PROTOCOL, &GRAPHICS_OUTPUT_GUID, ptr::null_mut(), &mut count, &mut handles) };
+        if !is_error(s) && !handles.is_null() {
+            for i in 0..count {
+                let mut gop = ptr::null_mut::<c_void>();
+                // SAFETY: the firmware filled `count` handles; the out-pointer is valid.
+                let s = unsafe { (self.bs().handle_protocol)(*handles.add(i), &GRAPHICS_OUTPUT_GUID, &mut gop) };
+                if !is_error(s) {
+                    any = true;
+                    add(gop.cast());
+                }
+            }
+            // SAFETY: allocated by locate_handle_buffer just above.
+            unsafe { (self.bs().free_pool)(handles.cast()) };
+        }
+        if n == 0 {
+            println!("Screen: {}; booting without a framebuffer", if any { "no display has a linear framebuffer (blt-only)" } else { "no graphics output protocol" });
+        }
+        found
+    }
+
+    /// The linear framebuffer of one graphics output, if it has one.
+    fn framebuffer(gop: *mut GraphicsOutput) -> Option<Framebuffer> {
+        // SAFETY: the GOP, its mode and info structures are owned by the firmware (null: not set up).
+        let (mode, info) = unsafe {
+            let mode = gop.as_ref()?.mode.as_ref()?;
+            (mode, mode.info.as_ref()?)
+        };
         let (red, green, blue) = match info.pixel_format {
             PIXEL_RGB => (0x0000_00FF, 0x0000_FF00, 0x00FF_0000),
             PIXEL_BGR => (0x00FF_0000, 0x0000_FF00, 0x0000_00FF),
             PIXEL_BITMASK => (info.red_mask, info.green_mask, info.blue_mask),
-            _ => {
-                println!("Screen: the display has no linear framebuffer (blt-only); booting without one");
-                return Framebuffer::default();
-            }
+            _ => return None,
         };
-        Framebuffer {
+        Some(Framebuffer {
             addr: mode.frame_buffer_base,
             size: mode.frame_buffer_size as u64,
             width: info.horizontal_resolution,
@@ -215,7 +251,7 @@ impl Firmware {
             green_mask: green,
             blue_mask: blue,
             _reserved: 0,
-        }
+        })
     }
 
     fn rsdp(&self) -> u64 {
@@ -384,12 +420,15 @@ fn boot(fw: &Firmware) -> Result<Infallible, BootError> {
     console::print_ucs2(st.firmware_vendor);
     println!(" (revision {:#x})", st.firmware_revision);
 
-    let framebuffer = fw.framebuffer();
+    let [framebuffer, more_screens @ ..] = fw.screens();
     if framebuffer.is_present() {
         println!(
             "Screen: {}x{}, stride {}, framebuffer at {:#x}",
             framebuffer.width, framebuffer.height, framebuffer.stride, framebuffer.addr
         );
+    }
+    for (i, s) in more_screens.iter().enumerate().filter(|(_, s)| s.is_present()) {
+        println!("Screen {}: {}x{}, stride {}, framebuffer at {:#x}", i + 2, s.width, s.height, s.stride, s.addr);
     }
     let rsdp = fw.rsdp();
     if rsdp != 0 {
@@ -526,6 +565,7 @@ fn boot(fw: &Firmware) -> Result<Infallible, BootError> {
                 rsdp_addr: rsdp,
                 firmware_revision: st.firmware_revision,
                 nx_enabled: nx as u32,
+                more_screens,
             },
         );
     }

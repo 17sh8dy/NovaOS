@@ -24,7 +24,12 @@ extern crate std;
 /// "NOVABOOT" in little-endian ASCII.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NOVABOOT");
 /// Bumped whenever the layout of [`BootInfo`] changes.
-pub const VERSION: u32 = 1;
+///
+/// * 1: one screen.
+/// * 2: `more_screens` at the end. The kernel still starts from a version 1 NovaBoot.
+pub const VERSION: u32 = 2;
+/// How many screens besides the first one NovaBoot reports at most.
+pub const MORE_SCREENS: usize = 3;
 
 /// The fixed virtual memory layout NovaBoot sets up.
 pub mod layout {
@@ -81,14 +86,40 @@ pub struct BootInfo {
     pub firmware_revision: u32,
     /// 1 if NX (no-execute) is enabled and used in the page tables.
     pub nx_enabled: u32,
+
+    /// (Version 2.) The framebuffers of further monitors; unused entries are all zero. Unlike
+    /// `framebuffer`, these are not necessarily mapped by the bootloader's page tables.
+    pub more_screens: [Framebuffer; MORE_SCREENS],
 }
 
+/// Size of a version 1 [`BootInfo`]: everything before `more_screens`.
+const V1_SIZE: usize = core::mem::offset_of!(BootInfo, more_screens);
+
 impl BootInfo {
-    /// True if the magic, version and size all match this build.
+    /// True if the magic is right and version and size are ones this build understands.
     pub fn is_valid(&self) -> bool {
-        self.magic == MAGIC
-            && self.version == VERSION
-            && self.size as usize == core::mem::size_of::<BootInfo>()
+        let size = match self.version {
+            1 => V1_SIZE,
+            VERSION => core::mem::size_of::<BootInfo>(),
+            _ => return false,
+        };
+        self.magic == MAGIC && self.size as usize == size
+    }
+
+    /// A copy in which everything this version of NovaBoot did not fill in is zero.
+    pub fn complete(&self) -> BootInfo {
+        let mut b = *self;
+        if self.version < 2 {
+            b.more_screens = Default::default();
+        }
+        b
+    }
+
+    /// Every usable screen, the first one first. Screens that share memory with an earlier one (a mirror,
+    /// or the same output reported twice) are left out.
+    pub fn screens(&self) -> impl Iterator<Item = Framebuffer> + '_ {
+        let all = move |i: usize| if i == 0 { self.framebuffer } else { self.more_screens[i - 1] };
+        (0..=MORE_SCREENS).map(all).enumerate().filter(move |(i, s)| s.is_present() && !(0..*i).any(|k| all(k).is_present() && all(k).overlaps(s))).map(|(_, s)| s)
     }
 
     /// Converts a physical address from this structure into a pointer.
@@ -128,6 +159,18 @@ pub struct Framebuffer {
 impl Framebuffer {
     pub fn is_present(&self) -> bool {
         self.addr != 0 && self.width != 0 && self.height != 0 && self.bytes_per_pixel == 4
+    }
+
+    /// Bytes from the first pixel to the end of the last row.
+    pub fn bytes(&self) -> u64 {
+        self.stride as u64 * self.height as u64 * 4
+    }
+
+    /// Do the two use some of the same memory (whole 4 KiB pages)?
+    pub fn overlaps(&self, o: &Framebuffer) -> bool {
+        let pages = |f: &Framebuffer| (f.addr / 4096, (f.addr + f.bytes()).div_ceil(4096));
+        let ((a, b), (c, d)) = (pages(self), pages(o));
+        a < d && c < b
     }
 
     /// Packs an 8-bit-per-channel colour into this framebuffer's pixel format.
@@ -399,9 +442,30 @@ mod tests {
             rsdp_addr: 0,
             firmware_revision: 0,
             nx_enabled: 0,
+            more_screens: Default::default(),
         };
         assert!(info.is_valid());
         info.version += 1;
         assert!(!info.is_valid());
+
+        // Version 1 ends before `more_screens`: whatever lies there is not used.
+        let screen = |addr| Framebuffer { addr, width: 1920, height: 1080, stride: 1920, bytes_per_pixel: 4, ..Default::default() };
+        info.framebuffer = screen(0x8000_0000);
+        info.more_screens[0] = screen(0x9000_0000);
+        info.version = 1;
+        assert!(!info.is_valid(), "the size of version 2 with the number of version 1");
+        info.size = 168;
+        assert_eq!(V1_SIZE, 168);
+        assert!(info.is_valid());
+        assert_eq!(info.complete().screens().count(), 1);
+
+        // Version 2: a mirror of the first screen and one that shares its last page do not count.
+        info.version = 2;
+        assert!(!info.is_valid());
+        info.size = core::mem::size_of::<BootInfo>() as u32;
+        assert!(info.is_valid());
+        info.more_screens = [screen(0x8000_0000), screen(0x9000_0000), screen(0x8000_0000 + 1920 * 1080 * 4 - 4)];
+        let found: std::vec::Vec<u64> = info.complete().screens().map(|s| s.addr).collect();
+        assert_eq!(found, [0x8000_0000, 0x9000_0000]);
     }
 }

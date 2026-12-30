@@ -37,13 +37,22 @@ const ARROW: [&str; 17] = [
 
 impl Desktop {
     pub(crate) fn paint_wallpaper(&mut self) {
-        let (w, h, u) = (self.w, self.h, self.m.u);
+        let (on, u) = (self.main_rect(), self.m.u);
         let paper = self.look.paper();
         let wp = &mut self.wallpaper;
-        paper.paint(wp);
+        if self.monitors.len() == 1 {
+            paper.paint(wp);
+        } else {
+            // Every monitor has the whole picture, drawn to its own size.
+            for &m in &self.monitors {
+                let mut one = Canvas::new(m.w as usize, m.h as usize, 0);
+                paper.paint(&mut one);
+                wp.blit(&one, one.bounds(), m.x, m.y, m);
+            }
+        }
         // The emblem sits right of centre, where a freshly opened Terminal leaves the wallpaper visible.
-        let (cx, cy) = (w * 84 / 100, (h - self.m.taskbar_h) * 50 / 100);
-        let all = wp.bounds();
+        let (cx, cy) = (on.x + on.w * 84 / 100, on.y + (on.h - self.m.taskbar_h) * 50 / 100);
+        let all = on;
         let base = wp.get(cx, cy).unwrap_or(0);
         let ink = if (base >> 8 & 0xFF) > 0x90 { rgb(0x20, 0x28, 0x48) } else { WHITE };
         wp.star(cx, cy - 34 * u, 30 * u, mix(base, ink, 70));
@@ -100,7 +109,7 @@ impl Desktop {
         if let Some(l) = locked.filter(|l| l.mode == Mode::Unlock) {
             // Nothing of the desktop shows through the lock screen, only the wallpaper.
             self.backdrop(back, area, 120);
-            l.draw(back, &self.m, self.screen(), area, &self.p, (&self.clock, &self.date));
+            l.draw(back, &self.m, self.main_rect(), area, &self.p, (&self.clock, &self.date));
         } else {
             if self.setup.is_some() {
                 self.backdrop(back, area, 60);
@@ -110,8 +119,8 @@ impl Desktop {
             }
             if let Some(l) = locked {
                 back.tint(area, 0, 120, area);
-                self.cast_shadow(back, Lock::card(&self.m, self.screen()), 16 * self.m.u, 255, area);
-                l.draw(back, &self.m, self.screen(), area, &self.p, (&self.clock, &self.date));
+                self.cast_shadow(back, Lock::card(&self.m, self.main_rect()), 16 * self.m.u, 255, area);
+                l.draw(back, &self.m, self.main_rect(), area, &self.p, (&self.clock, &self.date));
             }
         }
         for c in &self.motion.cross {

@@ -117,6 +117,11 @@ desktop opens it, R or Restore puts an item back where it came from, and Empty b
 port reset) before Nova gives up on it, which rescued several ports on the ASUS. Still open: some ports on the
 second controller.
 
+**Version 0.2.0: several monitors — done in QEMU.** The icons and the taskbar stay on the main monitor; windows and the
+pointer move between all of them, and Settings > Desktop & taskbar chooses the main one and their order. Nova has no
+graphics driver, so it can only use monitors the PC's firmware has switched on and reports separately. The desktop now
+starts with no window open: the Terminal is there, clean, when you open it.
+
 Next stages (more of the desktop, then the Vexa browser on Nova) are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Layout
@@ -187,11 +192,11 @@ boot takes ~1.3 s). To use TCG on another machine: `$env:NOVA_ACCEL = 'tcg'`.
 
 **Read [docs/REAL-HARDWARE.md](docs/REAL-HARDWARE.md) first**: the safe plan (Secure Boot left on via shim +
 MOK, no firmware changes, no disk writes, a `-NoDisks` build, BitLocker recovery key first).
-Linux scripts: `tools/build.sh`, `tools/secureboot/` (make-key, make-stick, qemu-test).
+Signing: `tools/secureboot/` (make-key, make-stick and a test, for Windows and for Linux).
 
 
 The contents of `build\esp` are a complete UEFI boot volume; with Secure Boot ON (the way we do it) the
-stick also carries shim and a MOK-signed NovaBoot, built by `tools/secureboot/make-stick.sh`. Nova has
+stick also carries shim and a MOK-signed NovaBoot, built by `tools/secureboot/make-stick.ps1`. Nova has
 booted to its desktop on the ASUS PC this way, with USB keyboard and mouse working. What a
 real PC needs that QEMU tests:
 an NVMe SSD (done), USB keyboard/mouse with no PS/2 port (done, tested in QEMU

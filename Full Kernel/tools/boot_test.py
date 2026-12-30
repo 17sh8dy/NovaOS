@@ -138,6 +138,31 @@ def skip_setup(qmp, serial) -> str | None:
     return "Esc did not put first-run setup off"
 
 
+def open_terminal(qmp, serial) -> str | None:
+    """The desktop starts with no window open: opens the Terminal from the launcher, by keyboard."""
+    if re.search(r"wm: Terminal open", read_log(serial)):
+        return "the Terminal was already open"
+
+    def wait_for(text):
+        end = time.time() + 15
+        while time.time() < end:
+            if text in read_log(serial):
+                return True
+            time.sleep(0.1)
+        return False
+
+    if not wait_for("shell: ready"):
+        return "the shell never started"
+    press(qmp, "meta_l")
+    if not wait_for("desktop: menu opened"):
+        return "the Windows key did not open the launcher"
+    type_text(qmp, "term\n")
+    if not wait_for("wm: Terminal opened"):
+        return "the launcher did not open the Terminal"
+    time.sleep(0.4)
+    return None
+
+
 def mouse_test(qmp, serial, start=(640, 400), move=(100, 50)) -> str | None:
     """Drives the guest's PS/2 mouse through QEMU's input layer and checks the
     kernel saw it. Returns None on success or a description of what failed."""
@@ -583,7 +608,7 @@ def login_test(qmp, serial, password) -> str | None:
         return "the second wrong password was not counted"
     if not attempt(password, r"login: unlocked"):
         return "the right password did not unlock"
-    if (err := skip_setup(qmp, serial)):
+    if (err := skip_setup(qmp, serial) or open_terminal(qmp, serial)):
         return err
     type_text(qmp, "echo after login\n")
     if not wait_for(r"con: after login"):
@@ -904,7 +929,7 @@ def apps_test(qmp, serial) -> str | None:
             return "the shell never started"
         if not wait_for(r"system: /system ready"):
             return "the /system folder was not set up"
-        term = geometry("Terminal", "open")
+        term = geometry("Terminal", "opened")
 
         # ---- Desktop icons: a rubber band over the first two, then a double-click opens one.
         m = wait_for(r"desktop: icons: (.*)")
@@ -1143,7 +1168,7 @@ def desktop_test(qmp, serial) -> str | None:
         launcher = (int(m.group(1)), int(m.group(2)))
         if not wait_for(r"shell: ready"):
             return "the shell never started"
-        term = geometry("Terminal", "open")
+        term = geometry("Terminal", "opened")
 
         # Something to look at in Files (the RAM file system is fine).
         for command, expect in [("install", r"con: installed \d+ programs"), ("mkdir /docs", None),
@@ -1312,8 +1337,6 @@ def nsh_test(qmp, serial) -> str | None:
 
     if not wait_for(r"shell: ready \(nsh, a user program, is process \d+\)"):
         return "the shell (nsh) never started as a user process"
-    if not wait_for(r"con: Nova shell \(nsh, a user program\)"):
-        return "nsh did not greet"
 
     out = output_of("install")
     if not out or not re.search(r"installed (\d+) programs", " ".join(out)):
@@ -1480,7 +1503,7 @@ def main() -> int:
                 reason = f"the log contains {text!r}, which this build must not print"
 
         if ok and (opts.mouse or opts.shell or opts.nsh or opts.user or opts.desktop or opts.apps or opts.usb or opts.net or opts.disk_phase):
-            if (problem := skip_setup(qmp, serial)):
+            if (problem := skip_setup(qmp, serial) or open_terminal(qmp, serial)):
                 ok = False
                 reason = f"setup test: {problem}"
 

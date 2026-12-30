@@ -128,6 +128,8 @@ pub struct SimpleTextOutput {
 }
 
 pub const ALLOCATE_ANY_PAGES: u32 = 0;
+/// `locate_handle_buffer`: every handle that has the given protocol.
+pub const BY_PROTOCOL: u32 = 2;
 pub const LOADER_DATA: u32 = 2;
 
 #[repr(C)]
@@ -170,7 +172,8 @@ pub struct BootServices {
     pub close_protocol: usize,
     pub open_protocol_information: usize,
     pub protocols_per_handle: usize,
-    pub locate_handle_buffer: usize,
+    pub locate_handle_buffer:
+        unsafe extern "efiapi" fn(u32, *const Guid, *mut c_void, *mut usize, *mut *mut Handle) -> Status,
     pub locate_protocol: unsafe extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
     // The table continues, but NovaBoot reads nothing past this point.
 }

@@ -23,10 +23,14 @@ then runs `grubx64.efi` if it is signed by a key in its own list (the
 **MOK**, Machine Owner Key). We sign NovaBoot with our own key and enrol that
 key once per PC:
 
-1. `tools/secureboot/make-key.sh` (on Linux): key pair in `~/.nova-keys`. The
-   private key never leaves that folder.
-2. `tools/build.sh` then `tools/secureboot/make-stick.sh`: signed NovaBoot +
-   shim + MokManager + the kernel + `nova-mok.der`, in `build/secureboot-esp`.
+1. `tools\secureboot\make-key.ps1` (Windows): makes the key inside the PC's TPM.
+   It cannot be copied out, so there is no backup: after a TPM reset or a new
+   motherboard, make and enrol a new one. Programs running as the same Windows
+   user can sign with it; it has no PIN.
+2. `tools\build.ps1 -NoDisks -Safe 30` then `tools\secureboot\make-stick.ps1`:
+   signed NovaBoot + shim + MokManager + the kernel + `nova-mok.der`, in
+   `build\secureboot-esp`. (On Linux: `make-key.sh`, which keeps a key file in
+   `~/.nova-keys`, then `tools/build.sh` and `make-stick.sh`.)
 3. First boot of the stick on a PC: shim can't verify NovaBoot yet and opens
    **MokManager** -> *Enroll key from disk* -> the stick -> `nova-mok.der` ->
    *Continue* -> *Yes* -> *Reboot*. (On Ubuntu: `sudo mokutil --import nova-mok.der`, reboot, confirm.)
@@ -40,12 +44,15 @@ for BitLocker (TPM PCR 7) should not change. Have the recovery key anyway.
 "initialised data" yet has no bytes in the file (lld leaves that for all-zero statics in `.data`). shim then
 shows "Verification failed: (0x3) Unsupported" before MokManager (the serial log says "Section N is inside
 image headers"). `tools/pefix.py` (run by `build.ps1`/`build.sh` before signing) marks such a section as BSS.
-If shim ever shows `Unsupported` again, run `qemu-test.sh` on the Dell and read `build/sb-test/*.log`: a
+If shim ever shows `Unsupported` again, run `qemu_test.py` and read `build/sb-test/*/serial.log`: a
 key-not-enrolled refusal says "Security Violation", anything else is a file-format problem.
 
 `tools/secureboot/qemu-test.sh` checks all of this in QEMU with Secure Boot
 enforcing and Microsoft's keys: refused without the key, boots with it, and
-refuses a tampered NovaBoot.
+refuses a tampered NovaBoot. It needs Linux. `python tools\secureboot\qemu_test.py`
+does the same three checks on Windows in seconds with the real shim, except that
+the firmware does not check shim itself (QEMU on Windows has no SMM): it is only
+told that Secure Boot is on.
 
 **Microsoft-signed Nova (no MOK step):** possible later via the public shim
 review (a registered organisation, an EV code-signing certificate, SBAT
@@ -103,9 +110,9 @@ If a BitLocker recovery screen ever appears: type the saved key.
 
 ## What the screen shows
 
-* From the kernel's first line, the **boot log** is drawn on screen; when the
-  desktop starts it continues in the Terminal window until the shell starts.
-  If a boot freezes, the last lines show where.
+* From the kernel's first line, the **boot log** is drawn on screen until the desktop
+  appears. If a boot freezes before that, the last lines show where; after that the
+  safety net's crash screen shows them. On a Nova disk the log is in `/system/logs/boot.log`.
 * A crash shows the **crash screen** with the registers and the **last log
   lines**. A phone photo of it is a complete bug report.
 
@@ -124,6 +131,8 @@ If a BitLocker recovery screen ever appears: type the saved key.
   (Esc puts it off). Build with `-SkipSetup` to leave it out.
 * **Keyboard/mouse:** no USB hub support yet: use the rear USB ports on the
   motherboard (not front panel, monitor or dock), or a PS/2 keyboard.
+* **More than one monitor:** used if the firmware reports them separately; look for `Screen 2:` in NovaBoot's lines. Needs a
+  NovaBoot from version 0.2.0, signed again.
 * **32 threads:** supported (limit 64).
 * This PC has an unresolved CPU Machine Check reset problem; a sudden reset
   may be that rather than Nova.

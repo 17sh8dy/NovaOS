@@ -21,8 +21,8 @@
 use crate::bootdata;
 use crate::log::SpinLock;
 use crate::pmm;
-use core::sync::atomic::{AtomicU64, Ordering};
-use nova_bootinfo::{BootInfo, MemoryKind};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use nova_bootinfo::{BootInfo, Framebuffer, MemoryKind, layout};
 use nova_paging::dynamic::{AddressSpace, TableMemory};
 use nova_paging::{MapError, NO_EXECUTE, PAGE_SIZE, WRITABLE};
 
@@ -136,6 +136,16 @@ pub unsafe fn init() -> Result<Summary, &'static str> {
         space
             .map_range(direct + start, start, end - start, WRITABLE | nx | PWT)
             .map_err(fail("could not map the framebuffer (does it overlap RAM?)"))?;
+        // Further monitors the same way. One that cannot be mapped is left dark: never a reason not to start.
+        for (i, s) in info.screens().enumerate().skip(1) {
+            let start = s.addr & !(PAGE_SIZE - 1);
+            let fits = s.addr.checked_add(s.bytes()).is_some_and(|end| end <= layout::MAX_DIRECT_MAP);
+            let free = fits && (start..s.addr + s.bytes()).step_by(PAGE_SIZE as usize).all(|p| space.translate(direct + p).is_none());
+            let end = (s.addr.saturating_add(s.bytes())).next_multiple_of(PAGE_SIZE);
+            if free && space.map_range(direct + start, start, end - start, WRITABLE | nx | PWT).is_ok() {
+                MORE_SCREENS.fetch_or(1 << i, Ordering::SeqCst);
+            }
+        }
     }
 
     // 3. The kernel image, section by section.
@@ -192,6 +202,15 @@ pub unsafe fn init() -> Result<Summary, &'static str> {
     let tables = count_tables(&mut space);
     SPACE.with(|s| *s = Some(space));
     Ok(Summary { root, ram_ranges: ranges, direct_map_bytes: mapped_bytes, tables })
+}
+
+/// Bit i: screen i of [`BootInfo::screens`] (from the second one on) is mapped.
+static MORE_SCREENS: AtomicUsize = AtomicUsize::new(0);
+
+/// The screens the kernel can draw on, the first one first (valid after [`init`]).
+pub fn screens() -> impl Iterator<Item = Framebuffer> {
+    let mapped = MORE_SCREENS.load(Ordering::SeqCst) | 1;
+    bootdata::info().screens().enumerate().filter(move |(i, _)| mapped & 1 << i != 0).map(|(_, s)| s)
 }
 
 /// Counts the page-table pages reachable from the root (for the boot log).

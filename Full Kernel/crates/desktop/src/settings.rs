@@ -30,6 +30,9 @@ pub enum Appearance {
     Auto,
 }
 
+/// The most monitors Nova drives (NovaBoot reports no more).
+pub const MAX_MONITORS: usize = 4;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// 0 = never.
@@ -58,6 +61,10 @@ pub struct Settings {
     pub icons: u32,
     /// The browser to use, by name; empty = not decided.
     pub browser: String,
+    /// The monitor with the icons and the taskbar, counted from 0 as the firmware lists them.
+    pub main_monitor: usize,
+    /// The monitors stand the other way round: the last one is on the left.
+    pub monitors_swapped: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +86,8 @@ impl Default for Settings {
             notify: true,
             icons: (1 << APPS.len()) - 1,
             browser: String::new(),
+            main_monitor: 0,
+            monitors_swapped: false,
         }
     }
 }
@@ -154,6 +163,12 @@ impl Settings {
                 "desktop_icons" => {
                     s.icons = APPS.iter().enumerate().filter(|(_, a)| v.split(',').any(|n| n.trim().eq_ignore_ascii_case(a.name))).fold(0, |m, (i, _)| m | 1 << i);
                 }
+                "main_monitor" => {
+                    if let Some(n) = v.parse::<usize>().ok().filter(|n| (1..=MAX_MONITORS).contains(n)) {
+                        s.main_monitor = n - 1;
+                    }
+                }
+                "monitors_swapped" => s.monitors_swapped = flag(s.monitors_swapped),
                 "browser" => s.browser = v.chars().filter(|c| !c.is_control()).take(32).collect(),
                 _ => {}
             }
@@ -167,7 +182,7 @@ impl Settings {
             "# Nova settings (written by the Settings app; plain text, safe to edit)\n\
              lock_minutes = {}\nutc_offset_minutes = {}\nclock = {}\nwallpaper = {}\nappearance = {}\naccent = {}\nperformance = {}\n\
              reduce_motion = {}\ncompact = {}\ntaskbar_center = {}\ntaskbar_labels = {}\none_click = {}\nlarge_pointer = {}\nnotifications = {}\n\
-             desktop_icons = {}\nbrowser = {}\n",
+             desktop_icons = {}\nbrowser = {}\nmain_monitor = {}\nmonitors_swapped = {}\n",
             self.lock_minutes,
             self.utc_offset_min,
             if self.clock_24h { "24h" } else { "12h" },
@@ -191,7 +206,9 @@ impl Settings {
             on_off(self.large_pointer),
             on_off(self.notify),
             icons.join(", "),
-            self.browser
+            self.browser,
+            self.main_monitor + 1,
+            on_off(self.monitors_swapped)
         )
     }
 
@@ -234,6 +251,8 @@ impl Settings {
                 Key::TaskbarPlace => self.taskbar_center = i == 1,
                 Key::Clock => self.clock_24h = i == 0,
                 Key::Pointer => self.large_pointer = i == 1,
+                Key::MainMonitor => self.main_monitor = i,
+                Key::MonitorOrder => self.monitors_swapped = i == 1,
                 Key::Browser => self.browser = facts.browser_choices().get(i).filter(|_| i > 0).cloned().unwrap_or_default(),
                 _ => {}
             },
@@ -267,6 +286,8 @@ pub enum Key {
     Density,
     TaskbarPlace,
     TaskbarLabels,
+    MainMonitor,
+    MonitorOrder,
     OneClick,
     Notify,
     /// The desktop icon of entry number n of [`APPS`].
@@ -320,6 +341,8 @@ pub struct Facts {
     /// First-run setup was put off and can be finished.
     pub setup_open: bool,
     pub about: Vec<(String, String)>,
+    /// The size of each monitor.
+    pub monitors: Vec<(i32, i32)>,
 }
 
 impl Facts {
@@ -368,6 +391,15 @@ pub fn row(key: Key, s: &Settings, f: &Facts) -> Row {
         Key::Density => ("Spacing", "How closely desktop icons and lists are packed", Control::Choice(words(&["Comfortable", "Compact"]), s.compact as usize)),
         Key::TaskbarPlace => ("Taskbar position of apps", "Where the launcher and open windows sit", Control::Choice(words(&["Left", "Center"]), s.taskbar_center as usize)),
         Key::TaskbarLabels => ("Window names on the taskbar", "Off shows only icons", Control::Switch(s.taskbar_labels)),
+        Key::MainMonitor => {
+            let all = f.monitors.iter().enumerate().map(|(i, (w, h))| alloc::format!("{}: {w} x {h}", i + 1)).collect();
+            ("Main monitor", "Has the desktop icons and the taskbar", Control::Choice(all, if s.main_monitor < f.monitors.len() { s.main_monitor } else { 0 }))
+        }
+        Key::MonitorOrder => {
+            let order: Vec<String> = (1..=f.monitors.len()).map(|i| alloc::format!("{i}")).collect();
+            let back: Vec<String> = order.iter().rev().cloned().collect();
+            ("Order from left to right", "Match how the monitors stand on your desk", Control::Choice(alloc::vec![order.join("  "), back.join("  ")], s.monitors_swapped as usize))
+        }
         Key::OneClick => ("Click once to open", "Desktop icons and folders. Off: click twice", Control::Switch(s.one_click)),
         Key::Notify => ("Notifications", "Off keeps them in the panel without popping up", Control::Switch(s.notify)),
         Key::AppIcon(i) => {
@@ -571,6 +603,7 @@ impl Cat {
     fn keys(self, f: &Facts) -> Vec<Key> {
         let v: &[Key] = match self {
             Cat::Personal => &[Key::Appearance, Key::Accent, Key::Wallpaper],
+            Cat::Desktop if f.monitors.len() > 1 => &[Key::OneClick, Key::MainMonitor, Key::MonitorOrder, Key::TaskbarPlace, Key::TaskbarLabels, Key::Density, Key::Notify],
             Cat::Desktop => &[Key::OneClick, Key::TaskbarPlace, Key::TaskbarLabels, Key::Density, Key::Notify],
             Cat::Apps => {
                 let mut v = alloc::vec![Key::Browser];
@@ -910,6 +943,8 @@ mod tests {
             notify: false,
             icons: 0b101,
             browser: String::from("Vexa"),
+            main_monitor: 1,
+            monitors_swapped: true,
         };
         let text = s.to_text();
         assert!(text.contains("wallpaper = Forest") && text.contains("clock = 12h") && text.contains("desktop_icons = Terminal, Notes"));
@@ -954,6 +989,22 @@ mod tests {
             }
         }
         assert_eq!(row(Key::Wallpaper, &s, &f).control, Control::Papers(1));
+    }
+
+    #[test]
+    fn monitor_rows_appear_only_with_several_monitors() {
+        let one = Facts { monitors: alloc::vec![(1920, 1080)], ..Facts::default() };
+        assert!(!Cat::Desktop.keys(&one).contains(&Key::MainMonitor));
+        let two = Facts { monitors: alloc::vec![(2560, 1440), (1920, 1080)], ..Facts::default() };
+        assert!(Cat::Desktop.keys(&two).contains(&Key::MainMonitor));
+        let mut s = Settings::default();
+        assert!(s.apply(SetAct::Pick(Key::MainMonitor, 1), &two) && s.main_monitor == 1);
+        assert!(s.apply(SetAct::Pick(Key::MonitorOrder, 1), &two) && s.monitors_swapped);
+        let Control::Choice(names, on) = row(Key::MainMonitor, &s, &two).control else { panic!() };
+        assert_eq!((names, on), (alloc::vec![String::from("1: 2560 x 1440"), String::from("2: 1920 x 1080")], 1));
+        // The second monitor is unplugged: the first one is shown as the main one.
+        assert!(matches!(row(Key::MainMonitor, &s, &one).control, Control::Choice(_, 0)));
+        assert_eq!(Settings::parse("main_monitor = 0\nmain_monitor = 9").main_monitor, 0);
     }
 
     #[test]

@@ -37,12 +37,12 @@ class Failed(Exception):
 class Nova:
     """One boot. Leaving the `with` block cuts the power."""
 
-    def __init__(self, what):
+    def __init__(self, what, extra=()):
         print(f"--- {what}")
         self.serial = q.BUILD / "serial.log"
         self.serial.unlink(missing_ok=True)
         port = t.free_port()
-        args = q.base_args(q.find_qemu()) + ["-display", "none", "-serial", "file:serial.log", "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off"]
+        args = q.base_args(q.find_qemu()) + ["-display", "none", "-serial", "file:serial.log", "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off", *extra]
         self.proc = subprocess.Popen(args, cwd=q.BUILD, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         self.mark = 0
         try:
@@ -94,15 +94,21 @@ class Nova:
     def type(self, text):
         t.type_text(self.qmp, text)
 
-    def click(self, x, y, button="left"):
+    def move(self, x, y):
         while self.pos != [x, y]:
             d = [max(-80, min(80, a - b)) for a, b in zip((x, y), self.pos)]
             self.qmp.cmd("input-send-event", events=[{"type": "rel", "data": {"axis": a, "value": v}} for a, v in zip("xy", d)])
             self.pos = [a + b for a, b in zip(self.pos, d)]
             time.sleep(0.03)
-        for down in (True, False):
-            self.qmp.cmd("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": button}}])
-            time.sleep(0.05)
+
+    def button(self, down, button="left"):
+        self.qmp.cmd("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": button}}])
+        time.sleep(0.05)
+
+    def click(self, x, y, button="left"):
+        self.move(x, y)
+        self.button(True, button)
+        self.button(False, button)
 
     def spot(self, line, name):
         m = re.findall(rf"{re.escape(name)} at \((\d+), (\d+)\)", line)
@@ -124,6 +130,15 @@ class Nova:
 
     def page(self, n):
         return self.wait(rf"setup: page {n} of 7 \(\w+\): (.*)").group(1)
+
+    def terminal(self):
+        """Opens the Terminal, which must not have been open since the start."""
+        self.absent(r"wm: Terminal open", "the Terminal was open at the start")
+        self.keys("meta_l")
+        self.wait(r"desktop: menu opened")
+        self.type("term\n")
+        self.wait(r"wm: Terminal opened")
+        time.sleep(0.4)
 
     def unlock(self, password):
         self.type(password + "\n")
@@ -148,6 +163,8 @@ def run():
         n.absent("con: .*leaked", "keys typed during setup reached the shell")
         n.shot("put_off")
         first_id = n.wait(r"account: new NovaOS ID made", whole=True)
+        n.terminal()
+        n.shot("terminal")
         n.type("disks\n")
         disk = n.wait(r"con: +disk (\d+): QEMU HARDDISK, 64 MiB").group(1)
         n.type(f"format {disk} erase\n")
@@ -199,9 +216,9 @@ def run():
         n.shot("account")
         n.click(*n.spot(line, "Create password"))
         n.wait(r"login: password card open \(create\)")
-        n.type("short\n")
+        n.type("ab\n")  # one character less than the minimum
         time.sleep(0.2)
-        n.keys(*["backspace"] * 5)
+        n.keys(*["backspace"] * 2)
         n.type(PASSWORD + "\n" + "something-else\n")
         time.sleep(0.5)
         n.absent("new password saved", "two different passwords were accepted")
@@ -228,6 +245,7 @@ def run():
         n.keys("ret")
         n.wait(r"setup: finished")
         n.shot("desktop")
+        n.terminal()
         n.type("sync\n")
         n.wait(r"con: synced")
         ram = n.memory()
@@ -243,6 +261,7 @@ def run():
         n.absent("con: .*leaked", "keys typed on the lock screen reached the shell")
         n.unlock(PASSWORD)
         n.shot("unlocked")
+        n.terminal()
         n.type("account\n")
         need(n.wait(r"con: NovaOS ID +(\S+)").group(1) == first_id, "the NovaOS ID changed")
         n.wait(r"con: password +set")
@@ -322,6 +341,7 @@ def run():
         n.type(PASSWORD + "\n")
         n.wait(r"login: wrong password \(1 in a row\)")
         n.unlock(SECOND)
+        n.terminal()
         n.type("account\n")
         need(n.wait(r"con: NovaOS ID +(\S+)").group(1) == first_id, "the NovaOS ID changed after recovery")
         n.type("sync\n")

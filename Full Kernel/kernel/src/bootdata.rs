@@ -41,7 +41,7 @@ pub unsafe fn capture(info: &BootInfo) {
         let dst: &mut [MemoryRegion; MAX_REGIONS] = &mut *STORE.map.get();
         dst[..map.len()].copy_from_slice(map);
         *STORE.len.get() = map.len();
-        (*STORE.info.get()).write(*info);
+        (*STORE.info.get()).write(info.complete());
     }
 }
 

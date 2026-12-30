@@ -246,8 +246,23 @@ fn kmain(boot_copy: &'static BootInfo) -> ! {
         bootlog::stop();
         // SAFETY: the framebuffer is mapped by vm::init at its direct-map
         // address and only the kernel draws to it (through gui.rs from here on).
-        let s = unsafe { Screen::new(fb, info.phys_to_virt(fb.addr)) };
-        gui::init(s, info, free_mib, 1);
+        let screen = |fb: nova_bootinfo::Framebuffer| unsafe { Screen::new(fb, info.phys_to_virt(fb.addr)) };
+        // More monitors as long as the pictures for them (about six buffers of their size) leave plenty of memory.
+        let budget = (free_mib << 20).min(1400 << 20) / 2;
+        let mut pixels = 0;
+        let mut screens = alloc::vec::Vec::new();
+        for (i, s) in vm::screens().enumerate() {
+            pixels += s.width as u64 * s.height as u64;
+            if i > 0 && pixels * 4 * 6 > budget {
+                kprintln!("framebuffer {}: {}x{} left out, not enough memory", i + 1, s.width, s.height);
+                break;
+            }
+            if i > 0 {
+                kprintln!("framebuffer {}: {}x{}, stride {}, at {:#x} (write-combining)", i + 1, s.width, s.height, s.stride, s.addr);
+            }
+            screens.push(screen(s));
+        }
+        gui::init(screens, info, free_mib, 1);
         have_gui = true;
     } else {
         kprintln!("framebuffer: none");

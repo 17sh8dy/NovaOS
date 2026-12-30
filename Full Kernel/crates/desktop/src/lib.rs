@@ -190,8 +190,13 @@ pub enum Event {
 }
 
 pub struct Desktop {
+    /// The size of the picture that holds every monitor.
     w: i32,
     h: i32,
+    /// Where each monitor is in that picture, in the order the firmware listed them.
+    monitors: Vec<Rect>,
+    /// The monitor with the icons, the taskbar and the lock screen.
+    main: usize,
     pub m: Metrics,
     /// The settings the desktop is drawn with, and what follows from them.
     look: Settings,
@@ -260,6 +265,8 @@ impl Desktop {
         let mut d = Self {
             w: w as i32,
             h: h as i32,
+            monitors: alloc::vec![Rect::new(0, 0, w as i32, h as i32)],
+            main: 0,
             m: Metrics::for_screen(h),
             look: Settings::default(),
             p: Palette::default(),
@@ -312,11 +319,15 @@ impl Desktop {
         if p == self.p && fx == self.fx && *s == self.look {
             return false;
         }
-        let repaint = s.wallpaper != self.look.wallpaper || fx.glass != self.fx.glass;
+        let rearranged = (s.main_monitor, s.monitors_swapped) != (self.look.main_monitor, self.look.monitors_swapped);
+        let repaint = s.wallpaper != self.look.wallpaper || fx.glass != self.fx.glass || rearranged;
         let had_motion = self.fx.motion;
         self.look = s.clone();
         self.p = p;
         self.fx = fx;
+        if rearranged {
+            self.arrange();
+        }
         if had_motion && !fx.motion {
             self.settle();
         }
@@ -357,15 +368,124 @@ impl Desktop {
         Rect::new(0, 0, self.w, self.h)
     }
 
+    // ---- Monitors ----
+
+    /// A desktop over several monitors of these sizes (the first is the main one until the settings say
+    /// otherwise). They stand side by side in one picture, their top edges in line.
+    pub fn with_monitors(sizes: &[(usize, usize)], subtitle: &str) -> Self {
+        let w = sizes.iter().map(|s| s.0).sum();
+        let h = sizes.iter().map(|s| s.1).max().unwrap_or(0);
+        let mut d = Self::new(w, h, subtitle);
+        if sizes.len() > 1 {
+            d.m = Metrics::for_screen(sizes[0].1);
+            d.monitors = sizes.iter().map(|&(w, h)| Rect::new(0, 0, w as i32, h as i32)).collect();
+            d.pointer = (0, 0);
+            d.arrange();
+            d.pointer = d.monitor_center();
+            d.paint_wallpaper();
+        }
+        d
+    }
+
+    /// Puts the monitors where the settings want them; each window, and the pointer, stays on its monitor.
+    /// Maximised windows get a new size: their apps must redraw.
+    fn arrange(&mut self) {
+        let n = self.monitors.len();
+        let old = self.monitors.clone();
+        let old_main = self.main_rect();
+        let mut x = 0;
+        for k in 0..n {
+            let i = if self.look.monitors_swapped { n - 1 - k } else { k };
+            self.monitors[i].x = x;
+            x += self.monitors[i].w;
+        }
+        self.main = if self.look.main_monitor < n { self.look.main_monitor } else { 0 };
+        let main = self.main_rect();
+        for w in &mut self.windows {
+            let mid = w.rect.x + w.rect.w / 2;
+            let on = old.iter().position(|m| mid >= m.x && mid < m.right());
+            // A window that is not open will open on the main monitor.
+            let dx = match on {
+                Some(i) if w.state == State::Closed && old[i] == old_main => main.x - old_main.x,
+                Some(i) => self.monitors[i].x - old[i].x,
+                None => 0,
+            };
+            w.rect.x += dx;
+            if let Some(r) = &mut w.restore {
+                r.x += dx;
+            }
+        }
+        for i in 0..self.windows.len() {
+            let (id, r) = (self.windows[i].id, self.windows[i].rect);
+            if self.windows[i].restore.is_some() {
+                // The taskbar may have come to (or left) the monitor this one fills.
+                let area = self.area_at(r.x + r.w / 2);
+                self.apply_rect(id, area);
+            } else {
+                self.move_window(id, r.x, r.y);
+            }
+        }
+        self.close_popup();
+        self.hide_toast();
+        self.drag = None;
+        self.resizing = None;
+        self.marquee = None;
+        self.settle();
+        let (px, py) = self.pointer;
+        if let Some(i) = old.iter().position(|m| m.contains(px, py)) {
+            self.pointer.0 += self.monitors[i].x - old[i].x;
+        }
+    }
+
+    pub fn monitors(&self) -> &[Rect] {
+        &self.monitors
+    }
+
+    /// The monitor with the icons, the taskbar, the lock screen and setup.
+    pub fn main_rect(&self) -> Rect {
+        self.monitors[self.main]
+    }
+
+    pub fn monitor_center(&self) -> (i32, i32) {
+        let r = self.main_rect();
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    /// The monitor at this distance from the left (the nearest one beyond the ends).
+    fn monitor_at(&self, x: i32) -> Rect {
+        self.monitors.iter().copied().find(|m| x >= m.x && x < m.right()).unwrap_or_else(|| {
+            let last = |r: &&Rect| if x < 0 { -r.x } else { r.x };
+            self.monitors.iter().max_by_key(last).copied().unwrap_or_default()
+        })
+    }
+
+    /// The part of the monitor at `x` that windows can fill (the taskbar is only on the main one).
+    fn area_at(&self, x: i32) -> Rect {
+        let m = self.monitor_at(x);
+        if m == self.main_rect() { self.work_area() } else { m }
+    }
+
+    /// Where the pointer ends up on its way from `from` to `to`: always on a monitor. Below the edge of a
+    /// lower monitor there is nothing, so it stops at the edge.
+    pub fn confine(&self, from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
+        if self.monitors.iter().any(|m| m.contains(to.0, to.1)) {
+            return to;
+        }
+        let m = self.monitors.iter().copied().find(|m| m.contains(from.0, from.1)).unwrap_or(self.main_rect());
+        (to.0.clamp(m.x, m.right() - 1), to.1.clamp(m.y, m.bottom() - 1))
+    }
+
     // ---- Layout ----
 
     pub fn taskbar(&self) -> Rect {
-        Rect::new(0, self.h - self.m.taskbar_h, self.w, self.m.taskbar_h)
+        let r = self.main_rect();
+        Rect::new(r.x, r.bottom() - self.m.taskbar_h, r.w, self.m.taskbar_h)
     }
 
-    /// The space windows live in (above the taskbar).
+    /// The space windows have on the main monitor (above the taskbar).
     pub fn work_area(&self) -> Rect {
-        Rect::new(0, 0, self.w, self.h - self.m.taskbar_h)
+        let r = self.main_rect();
+        Rect::new(r.x, r.y, r.w, r.h - self.m.taskbar_h)
     }
 
     /// Everything on the left (or in the middle) of the taskbar: the launcher, then the window buttons.
@@ -377,14 +497,14 @@ impl Desktop {
         ids.sort_unstable();
         let lw = label_width(Face::Strong, u, "Nova") + 46 * u;
         // Names shrink, then disappear, when there are more windows than room.
-        let room = self.tray().x - lw - 24 * u;
+        let room = self.tray().x - bar.x - lw - 24 * u;
         let n = ids.len().max(1) as i32;
         let mut bw = if self.look.taskbar_labels { (156 * u).min(room / n - gap) } else { 44 * u };
         if bw < 90 * u {
             bw = (44 * u).min(room / n - gap).max(12 * u);
         }
         let total = lw + ids.len() as i32 * (bw + gap);
-        let x = if self.look.taskbar_center { ((self.w - total) / 2).min(self.tray().x - total - 8 * u).max(6 * u) } else { 6 * u };
+        let x = if self.look.taskbar_center { (bar.x + (bar.w - total) / 2).min(self.tray().x - total - 8 * u).max(bar.x + 6 * u) } else { bar.x + 6 * u };
         let launcher = Rect::new(x, y, lw, h);
         (launcher, ids.iter().enumerate().map(|(i, &id)| (id, Rect::new(launcher.right() + gap + i as i32 * (bw + gap), y, bw, h))).collect())
     }
@@ -409,7 +529,7 @@ impl Desktop {
         let icon = icon_side(18, u) + 10 * u;
         let note = if self.note.is_empty() { 0 } else { label_width(Face::Small, u, &self.note) + 10 * u };
         let w = 20 * u + icon + if self.net.is_some() { icon } else { 0 } + note + label_width(Face::Strong, u, &self.clock);
-        Rect::new(self.w - w - 6 * u, bar.y + 6 * u, w, bar.h - 12 * u)
+        Rect::new(bar.right() - w - 6 * u, bar.y + 6 * u, w, bar.h - 12 * u)
     }
 
     fn title_rect(&self, w: &Window) -> Rect {
@@ -497,7 +617,8 @@ impl Desktop {
         let u = self.m.u;
         let (cw, ch) = self.icon_cell();
         let rows = (((self.work_area().h - 12 * u) / ch).max(1)) as usize;
-        Rect::new(12 * u + (i / rows) as i32 * cw, 12 * u + (i % rows) as i32 * ch, cw - 8 * u, ch - 4 * u)
+        let on = self.main_rect();
+        Rect::new(on.x + 12 * u + (i / rows) as i32 * cw, on.y + 12 * u + (i % rows) as i32 * ch, cw - 8 * u, ch - 4 * u)
     }
 
     /// The ids of the selected icons, in order.
@@ -554,8 +675,12 @@ impl Desktop {
         let moved = m.moved || (x - m.anchor.0).abs() > MARQUEE_SLOP || (y - m.anchor.1).abs() > MARQUEE_SLOP;
         let band = Self::band(m.anchor, (x, y));
         self.marquee = Some(Marquee { now: (x, y), moved, ..m });
-        if m.moved || moved {
+        if m.moved {
+            self.damage_outline(old, band, self.m.u);
+        } else if moved {
             self.add_damage(old.union(&band));
+        }
+        if m.moved || moved {
             self.select_icons(|_, r| r.intersects(&band));
         }
     }
@@ -629,7 +754,7 @@ impl Desktop {
         self.damage_window(id);
     }
 
-    /// Maximises a resizable window to the work area, or restores it. Returns
+    /// Maximises a resizable window on the monitor it is on, or restores it. Returns
     /// true if its size changed (its app must redraw).
     pub fn toggle_maximize(&mut self, id: u32) -> bool {
         let Some(i) = self.index(id) else { return false };
@@ -641,8 +766,8 @@ impl Desktop {
             Some(r) => self.apply_rect(id, r),
             None => {
                 self.windows[i].restore = Some(from);
-                let work = self.work_area();
-                self.apply_rect(id, work);
+                let area = self.area_at(from.x + from.w / 2);
+                self.apply_rect(id, area);
             }
         }
         self.show(id);
@@ -659,9 +784,9 @@ impl Desktop {
         let Some(w) = self.find(id) else { return };
         let b = self.m.border;
         let (mw, mh) = self.min_content();
-        let work = self.work_area();
         let r = w.rect;
-        let cw = cw.max(mw).min(work.right() - r.x - 2 * b);
+        let work = self.area_at(r.x + r.w / 2);
+        let cw = cw.max(mw).min(self.w - r.x - 2 * b);
         let ch = ch.max(mh).min(work.bottom() - r.y - self.m.title_h - 2 * b);
         self.apply_rect(id, Rect::new(r.x, r.y, cw + 2 * b, ch + self.m.title_h + 2 * b));
         if let Some(i) = self.index(id) {
@@ -762,8 +887,8 @@ impl Desktop {
         let Some(i) = self.index(id) else { return };
         let keep = 60 * self.m.u;
         let r = self.windows[i].rect;
-        let work = self.work_area();
-        let x = x.clamp(keep - r.w, work.right() - keep);
+        let x = x.clamp(keep - r.w, self.w - keep);
+        let work = self.area_at(x + r.w / 2);
         let y = y.clamp(0, work.bottom() - self.m.title_h);
         if (x, y) == (r.x, r.y) {
             return;
@@ -796,7 +921,7 @@ impl Desktop {
 
     fn damage_clocks(&mut self) {
         if self.lock.is_some() {
-            self.add_damage(Lock::clock_rect(&self.m, self.screen()));
+            self.add_damage(Lock::clock_rect(&self.m, self.main_rect()));
         }
         if self.panel_open {
             self.add_damage(self.panel_rect());
@@ -896,17 +1021,17 @@ impl Desktop {
         if let Some(rs) = self.resizing {
             let b = self.m.border;
             let (mw, mh) = self.min_content();
-            let work = self.work_area();
             let mut r = rs.from;
+            let work = self.area_at(r.x + r.w / 2);
             if rs.edges & EDGE_RIGHT != 0 {
-                r.w = (rs.from.w + x - rs.start.0).max(mw + 2 * b).min(work.right() - r.x);
+                r.w = (rs.from.w + x - rs.start.0).max(mw + 2 * b).min(self.w - r.x);
             }
             if rs.edges & EDGE_BOTTOM != 0 {
                 r.h = (rs.from.h + y - rs.start.1).max(mh + self.m.title_h + 2 * b).min(work.bottom() - r.y);
             }
             if r != rs.now {
-                self.add_damage(rs.now);
-                self.add_damage(r);
+                // (Its corners are round, so more than the line's width differs there.)
+                self.damage_outline(rs.now, r, self.m.radius + 2 * self.m.u);
                 self.resizing = Some(Resizing { now: r, ..rs });
             }
         }
@@ -1174,7 +1299,7 @@ impl Desktop {
             self.lock = None;
             self.damage_all();
         } else {
-            self.add_damage(Lock::card(&self.m, self.screen()));
+            self.add_damage(Lock::card(&self.m, self.main_rect()));
         }
         out
     }
@@ -1218,15 +1343,16 @@ impl Desktop {
         self.guard.2 = now;
         let changed = self.lock.as_mut().is_some_and(|l| l.tick(now));
         if changed {
-            self.add_damage(Lock::card(&self.m, self.screen()));
+            self.add_damage(Lock::card(&self.m, self.main_rect()));
         }
     }
 
     // ---- First-run setup ----
 
     pub fn setup_rect(&self) -> Rect {
-        let (w, h) = Setup::size(self.w, self.h, self.m.u);
-        Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h)
+        let on = self.main_rect();
+        let (w, h) = Setup::size(on.w, on.h, self.m.u);
+        Rect::new(on.x + (on.w - w) / 2, on.y + (on.h - h) / 2, w, h)
     }
 
     pub fn setup_shown(&self) -> bool {
@@ -1303,7 +1429,7 @@ impl Desktop {
 
     /// The pointer moved over the lock card or setup.
     fn hover_card(&mut self, x: i32, y: i32) {
-        let screen = self.screen();
+        let screen = self.main_rect();
         if let Some(l) = self.lock.as_mut() {
             if l.hover(&self.m, screen, x, y) {
                 self.add_damage(Lock::card(&self.m, screen));
@@ -1319,7 +1445,7 @@ impl Desktop {
     /// A press while the lock card or setup is up goes to it and nowhere else.
     fn press_card(&mut self, x: i32, y: i32) -> Vec<Event> {
         if self.lock.is_some() {
-            let (m, screen) = (self.m, self.screen());
+            let (m, screen) = (self.m, self.main_rect());
             let out = self.lock_do(|l| l.click(&m, screen, x, y).unwrap_or(Outcome::None));
             return if out == Outcome::None { Vec::new() } else { alloc::vec![Event::Lock(out)] };
         }
@@ -1337,6 +1463,21 @@ impl Desktop {
         }
     }
 
+    /// An outline `line` pixels wide went from `old` to `new`: only the strips around what both have
+    /// inside look different, so a big outline costs hardly more to move than a small one.
+    fn damage_outline(&mut self, old: Rect, new: Rect, line: i32) {
+        let all = old.union(&new);
+        let same = old.inset(line).intersect(&new.inset(line));
+        if same.is_empty() {
+            self.add_damage(all);
+            return;
+        }
+        self.add_damage(Rect::new(all.x, all.y, all.w, same.y - all.y));
+        self.add_damage(Rect::new(all.x, same.bottom(), all.w, all.bottom() - same.bottom()));
+        self.add_damage(Rect::new(all.x, same.y, same.x - all.x, same.h));
+        self.add_damage(Rect::new(same.right(), same.y, all.right() - same.right(), same.h));
+    }
+
     pub fn damage_all(&mut self) {
         self.add_damage(self.screen());
     }
@@ -1352,8 +1493,9 @@ impl Desktop {
         self.add_damage(self.taskbar());
     }
 
-    /// The rectangles to redraw since last time, merged so that overlapping
-    /// ones (and floods of small ones) don't get drawn twice.
+    /// The rectangles to redraw since last time, merged where one box costs little more than both
+    /// (and all together when there is a flood of them). Two long strips that only touch at a corner stay
+    /// two: their common box would be the whole area between them. Drawing the corner twice is harmless.
     pub fn take_damage(&mut self) -> Vec<Rect> {
         let mut rs = core::mem::take(&mut self.damage);
         let mut merged = true;
@@ -1362,8 +1504,7 @@ impl Desktop {
             'outer: for i in 0..rs.len() {
                 for j in i + 1..rs.len() {
                     let u = rs[i].union(&rs[j]);
-                    // Merge when they overlap, or when one box costs little more than both.
-                    if rs[i].intersects(&rs[j]) || u.area() <= (rs[i].area() + rs[j].area()) * 5 / 4 {
+                    if u.area() <= (rs[i].area() + rs[j].area()) * 5 / 4 {
                         rs[i] = u;
                         rs.swap_remove(j);
                         merged = true;

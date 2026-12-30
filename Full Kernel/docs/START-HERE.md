@@ -8,10 +8,29 @@ detail; this page is the orientation + current state.
 Machine-specific details (the signing machine's address, drive letters, which PC) are NOT in git (public
 repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignored). Read it too.
 
+## 2026-12-29: version 0.2.0 (confirmed on the ASUS, except the second monitor)
+
+* **Several monitors** (up to 4; `docs/ROADMAP.md`, "Several monitors"). Icons, taskbar, launcher, lock card and setup are on
+  the main one only. Settings > Desktop & taskbar chooses the main monitor and the left/right order; the rows appear only
+  with more than one monitor. **It needs the new NovaBoot** (boot protocol v2), signed again (next point); with the old
+  signed one the kernel starts as before, on one monitor. **On the ASUS the
+  second monitor stayed dark** (both hang on the same Radeon card): Nova has no graphics driver and can only use what the
+  firmware has switched on. The boot screen says `Screen 2: ...` if there is a second one.
+* **The Terminal is closed at the start.** The shell runs in the background; the window opens with a clear screen and only the
+  prompt, also when it is reopened after being closed (unless a program is still running in it). The USB lines it used
+  to show are in the `usb` command. The emulator tests open it with `open_terminal` (boot_test.py) or `Nova.terminal`.
+* **Passwords:** 3 characters or more (was 8). Everything under 8 is called weak.
+* **Selection box and resize outline:** only the strips that changed are redrawn, and waiting mouse movements become one
+  (`MouseQueue` in `crates/ps2`). A 1500 x 900 box takes 0.05 ms per move instead of 1.5 ms (`--example bench`, on the host).
+* **Signing moved to the main Windows PC** with a new key in its TPM (`tools/secureboot/make-key.ps1`, `make-stick.ps1`,
+  `qemu_test.py`; `docs/REAL-HARDWARE.md`). The Linux signing machine does not start any more, so its key is out of reach.
+  0.2.0 is signed and passes the shim test in QEMU, and enrolling the new key through MokManager was rehearsed there. Confirmed on
+  the ASUS: the new key is enrolled and the stick starts with Secure Boot on.
+* **Tests:** new `python tools/monitors_test.py` (two graphics cards in QEMU, about 25 s).
+
 ## 2026-12-28: first-run setup, accounts, one design for everything
 
-All emulator tests pass, and the user tried it out before it was committed (2026-12-29). A `-NoDisks -Safe 30` build was
-put on the stick; what the ASUS showed is not recorded here yet: ask the user.
+All emulator tests pass. The user tried the `-NoDisks -Safe 30` stick on the ASUS on 2026-12-29: "everything went great".
 
 * **First-run setup** (`crates/desktop/src/setup.rs`, `kernel/src/desktop.rs`): seven pages over the desktop on a new
   installation. The page and "done" live in `/system/setup`, every choice goes straight into `/system/settings`, so a
@@ -206,8 +225,8 @@ put on the stick; what the ASUS showed is not recorded here yet: ask the user.
 ## First real boot (what is planned)
 
 1. Build `tools\build.ps1 -NoDisks -Safe 30` (add `-SkipSetup` unless first-run setup is what you want to see).
-2. Sign NovaBoot on a Linux machine (`tools/secureboot/make-key.sh`, `make-stick.sh`; Windows has no
-   `sbsign`). The MOK private key lives only on that Linux machine, never in git, chat or on the stick.
+2. `tools\secureboot\make-stick.ps1` signs NovaBoot with the key in this PC's TPM and fills `build\secureboot-esp`; then
+   `python tools\secureboot\qemu_test.py`. Only needed when NovaBoot changed; otherwise copy just `NOVA\KERNEL.ELF`.
 3. Copy `build\secureboot-esp` to a FAT USB stick (copy, don't format an unknown stick without asking).
 4. Boot it from the firmware's one-time boot menu (F8 on ASUS). First time: shim opens MokManager ->
    Enroll key from disk -> `nova-mok.der` -> Continue -> Yes -> Reboot. Then boot the stick again.

@@ -112,7 +112,7 @@ pub fn wipe(s: &mut String) {
 // ---- Choosing a password ----
 
 /// The shortest new password Nova accepts (passwords set by earlier versions keep working).
-pub const MIN_LEN: usize = 8;
+pub const MIN_LEN: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Strength {
@@ -156,7 +156,10 @@ const COMMON: [&str; 30] = [
 pub fn strength(pw: &str) -> (Strength, &'static str) {
     let n = pw.chars().count();
     if n < MIN_LEN {
-        return (Strength::TooShort, "Use at least 8 characters");
+        return (Strength::TooShort, "Use at least 3 characters");
+    }
+    if n < 8 {
+        return (Strength::Weak, "Short passwords are quick to guess");
     }
     let lower: String = pw.chars().map(|c| c.to_ascii_lowercase()).collect();
     if COMMON.iter().any(|c| lower.contains(c) && lower.len() < c.len() + 7) {
@@ -231,7 +234,9 @@ mod tests {
 
     #[test]
     fn strength_advice() {
-        assert_eq!(strength("abc").0, Strength::TooShort);
+        assert_eq!(strength("ab").0, Strength::TooShort);
+        assert_eq!(strength("abc").0, Strength::Weak);
+        assert_eq!(strength("aB3$xYz").0, Strength::Weak, "short is weak however mixed");
         assert_eq!(strength("password1").0, Strength::Weak);
         assert_eq!(strength("Qwerty123!").0, Strength::Weak);
         assert_eq!(strength("aaaaaaaaaaaa").0, Strength::Weak);

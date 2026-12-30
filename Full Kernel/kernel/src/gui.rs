@@ -41,7 +41,9 @@ pub use nova_desktop::catalog::{BIN, BROWSER, CALC, FILES, LOCK, NOTES, PASSWORD
 pub const SUBTITLE: &str = "Full Kernel";
 
 pub struct Gui {
-    screen: Screen,
+    /// One per monitor, in the order of `desk.monitors()`.
+    screens: Vec<Screen>,
+    /// The picture that holds every monitor.
     back: Canvas,
     pub desk: Desktop,
     pointer: Pointer,
@@ -64,8 +66,10 @@ impl Gui {
         let changed = self.desk.render(&mut self.back);
         if !changed.is_empty() {
             let under = self.desk.put_pointer(&mut self.back);
-            for r in changed {
-                self.screen.present(&self.back, r);
+            for (screen, m) in self.screens.iter_mut().zip(self.desk.monitors()) {
+                for r in &changed {
+                    screen.present(&self.back, *r, (m.x as usize, m.y as usize));
+                }
             }
             self.desk.lift_pointer(&mut self.back, &under);
         }
@@ -144,9 +148,15 @@ impl Gui {
     /// Draws everything with these settings (`hour` decides for the automatic theme).
     /// Returns true if the colours changed; the System window must then be redrawn by the caller.
     pub fn apply_look(&mut self, s: &Settings, hour: u8) -> bool {
+        let before = (self.desk.monitors().to_vec(), self.desk.main_rect());
         if !self.desk.apply_look(s, hour) {
             return false;
         }
+        if before != (self.desk.monitors().to_vec(), self.desk.main_rect()) {
+            log_monitors(&self.desk);
+        }
+        // Rearranged monitors may have moved the pointer.
+        (self.pointer.x, self.pointer.y) = self.desk.pointer();
         let p = self.desk.p;
         self.files.p = p;
         self.files.compact = s.compact;
@@ -223,13 +233,13 @@ impl Gui {
     }
 }
 
-/// Builds the desktop: wallpaper, the Terminal window (focused), and the
-/// Files and System windows (closed until opened from the launcher).
-pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
+/// Builds the desktop: the wallpaper and every app's window, all closed until they are opened.
+pub fn init(screens: Vec<Screen>, info: &BootInfo, free_mib: u64, _cpus: usize) {
     // The desktop uses the smooth font; its sizes (title bars, the Terminal grid) are worked out from it below.
     nova_gfx::set_smooth(true);
-    let (w, h) = (screen.width(), screen.height());
-    let mut desk = Desktop::new(w, h, SUBTITLE);
+    let sizes: Vec<(usize, usize)> = screens.iter().map(|s| (s.width(), s.height())).collect();
+    let mut desk = Desktop::with_monitors(&sizes, SUBTITLE);
+    let (w, h) = sizes[0]; // the main monitor, until the settings are read
     let u = desk.m.u;
     let work = desk.work_area();
     let scale = 2 * u;
@@ -264,16 +274,24 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
     for id in [TERMINAL, FILES, SYSTEM, NOTES, CALC, SETTINGS] {
         desk.set_resizable(id, true);
     }
+    // Its shell runs in the background; the window opens when it is asked for.
+    desk.close(TERMINAL);
     let boot_lines = alloc::vec![
-        (String::from("Screen"), alloc::format!("{}x{}", info.framebuffer.width, info.framebuffer.height)),
+        (String::from(if sizes.len() > 1 { "Screens" } else { "Screen" }), sizes.iter().map(|(w, h)| alloc::format!("{w}x{h}")).collect::<Vec<_>>().join(" + ")),
         (String::from("Kernel at"), alloc::format!("{:#x}", info.kernel_virt)),
         (String::from("Free at boot"), alloc::format!("{free_mib} MiB")),
     ];
     let term = desk.content_rect(TERMINAL).unwrap_or_default();
     crate::kprintln!("desktop: {w}x{h}, terminal content at ({}, {}) {}x{} ({cols}x{rows} cells)", term.x, term.y, term.w, term.h);
+    if sizes.len() > 1 {
+        log_monitors(&desk);
+    }
+    let mut pointer = Pointer::centered(desk.width() as usize, desk.height() as usize);
+    (pointer.x, pointer.y) = desk.monitor_center();
+    let back = Canvas::new(desk.width() as usize, desk.height() as usize, 0);
     let mut gui = Gui {
-        back: Canvas::new(w, h, 0),
-        pointer: Pointer::centered(w, h),
+        back,
+        pointer,
         grid: Grid::new(cols, rows),
         term_scale,
         term_pad: pad,
@@ -284,41 +302,21 @@ pub fn init(screen: Screen, info: &BootInfo, free_mib: u64, _cpus: usize) {
         settings: SettingsView::new(Settings::default(), u),
         boot_lines,
         desk,
-        screen,
+        screens,
     };
     gui.set_apps(&Settings::default(), None);
     let (px, py) = (gui.pointer.x, gui.pointer.y);
     gui.desk.pointer_moved(px, py);
-    // The boot log so far, then every new line, in the Terminal until the shell starts.
-    crate::log::recent(|l| {
-        gui.grid.set_color(COLOR_DIM);
-        gui.grid.write_str(l);
-        gui.grid.write_str("\n");
-    });
-    gui.grid.set_color(COLOR_TEXT);
     gui.render_console();
     gui.flush();
     GUI.with(|g| *g = Some(gui));
-    crate::log::set_mirror(Some(boot_line));
 }
 
-/// A log line during boot, shown in the Terminal. Runs inside the log's lock:
-/// gives up rather than wait if the GUI is busy.
-fn boot_line(text: &str) {
-    GUI.try_with(|g| {
-        let Some(g) = g.as_mut() else { return };
-        g.grid.set_color(COLOR_DIM);
-        g.grid.write_str(text);
-        g.grid.write_str("\n");
-        g.grid.set_color(COLOR_TEXT);
-        g.render_console();
-        g.flush();
-    });
-}
-
-/// The shell is starting: stop showing log lines in the Terminal.
-pub fn end_boot_log() {
-    crate::log::set_mirror(None);
+/// Says where each monitor is (only when there are several).
+pub fn log_monitors(desk: &Desktop) {
+    let all: Vec<String> = desk.monitors().iter().enumerate().map(|(i, m)| alloc::format!("{}: {}x{} at ({}, {})", i + 1, m.w, m.h, m.x, m.y)).collect();
+    let main = desk.monitors().iter().position(|m| *m == desk.main_rect()).unwrap_or(0) + 1;
+    crate::kprintln!("monitors: {}; main {main}", all.join(", "));
 }
 
 /// Runs `f` on the GUI, then composes and presents what it changed.
@@ -371,8 +369,11 @@ pub fn mouse(ev: MouseEvent) -> Option<(Change, i32, i32, Vec<Event>)> {
         let now = crate::interrupts::ticks() * 1000 / crate::interrupts::TICK_HZ as u64;
         g.desk.set_time(now);
         g.files.now_ms = now;
-        let change = g.pointer.apply(ev);
-        let (x, y) = (g.pointer.x, g.pointer.y);
+        let from = (g.pointer.x, g.pointer.y);
+        let mut change = g.pointer.apply(ev);
+        let (x, y) = g.desk.confine(from, (g.pointer.x, g.pointer.y));
+        (g.pointer.x, g.pointer.y) = (x, y);
+        change.moved = (x, y) != from;
         let mut events = Vec::new();
         if change.moved {
             g.desk.pointer_moved(x, y);

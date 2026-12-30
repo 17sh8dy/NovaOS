@@ -14,7 +14,7 @@
 #![no_std]
 #![no_main]
 
-use nova_user::{CONSOLE, chdir, close, ctl, entry, errno, error_text, getcwd, pipe, print, println, readline, spawn, wait, write};
+use nova_user::{CONSOLE, chdir, close, ctl, entry, errno, error_text, getcwd, pipe, println, readline, spawn, wait, write};
 
 const PROMPT: &str = "nova> ";
 const MAX_STAGES: usize = 8;
@@ -177,7 +177,6 @@ fn execute(line: &str) {
 }
 
 fn main() -> i64 {
-    print!("Nova shell (nsh, a user program). Type 'help'.\n");
     let mut buf = [0u8; 512];
     loop {
         let n = readline(PROMPT, &mut buf);

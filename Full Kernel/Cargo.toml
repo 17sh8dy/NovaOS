@@ -32,7 +32,7 @@ members = [
 default-members = ["crates/bootinfo", "crates/elf", "crates/paging", "crates/pmm", "crates/heap", "crates/ps2", "crates/acpi", "crates/apic", "crates/kbd", "crates/fs", "crates/nvme", "crates/usb", "crates/gfx", "crates/desktop", "crates/console", "crates/x86", "crates/safety", "crates/auth", "crates/crypto", "crates/net", "crates/tls", "crates/realtek"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 

@@ -41,10 +41,11 @@ impl Screen {
         }
     }
 
-    /// Copies rectangle `r` of `canvas` (0x00RRGGBB pixels, same size as the
-    /// screen) to the same place on screen.
-    pub fn present(&mut self, canvas: &nova_gfx::Canvas, r: nova_gfx::Rect) {
-        let r = r.intersect(&nova_gfx::Rect::new(0, 0, self.width().min(canvas.width()) as i32, self.height().min(canvas.height()) as i32));
+    /// Copies rectangle `r` of `canvas` (0x00RRGGBB pixels) to the screen, which shows the part of the
+    /// canvas that starts at (`left`, `top`).
+    pub fn present(&mut self, canvas: &nova_gfx::Canvas, r: nova_gfx::Rect, (left, top): (usize, usize)) {
+        let shown = nova_gfx::Rect::new(left as i32, top as i32, self.width() as i32, self.height() as i32);
+        let r = r.intersect(&shown).intersect(&canvas.bounds());
         if r.is_empty() {
             return;
         }
@@ -53,7 +54,7 @@ impl Screen {
         for y in r.y as usize..r.bottom() as usize {
             let src = canvas.span(r.x as usize, y, r.w as usize);
             // SAFETY: the row segment lies inside the framebuffer (clipped above).
-            let dst = unsafe { self.base.add(y * stride + r.x as usize) };
+            let dst = unsafe { self.base.add((y - top) * stride + r.x as usize - left) };
             if same_layout {
                 // SAFETY: `src` and the framebuffer don't overlap; both are r.w pixels long.
                 unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };

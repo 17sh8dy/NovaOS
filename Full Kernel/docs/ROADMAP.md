@@ -135,11 +135,24 @@ in steps, each tested in QEMU:
 * Gaps: no text selection/clipboard in Notes; no double-click (to maximise or open); windows can't be
   resized from the left/top edges; the time zone has no daylight saving.
 
+## Several monitors (2026-12-29, version 0.2.0)
+
+* **NovaBoot** asks the firmware for every graphics output and reports each one that has its own framebuffer (boot protocol
+  v2, `more_screens`). Outputs that share a framebuffer (a mirrored picture) count as one.
+* **Kernel:** maps each framebuffer write-combining (`vm.rs`; one that cannot be mapped is left out) and draws one picture
+  that holds all monitors side by side, their top edges in line (`Desktop::with_monitors`). Each `Screen` shows its part.
+* **Main monitor:** the icons, taskbar, launcher, notifications, lock card and setup. The others have the wallpaper and any
+  windows dragged there; a window is maximised on the monitor it is on. The pointer stops where there is no monitor.
+* `/system/settings`: `main_monitor = 1..4`, `monitors_swapped = on|off`.
+* **Limits:** without a graphics driver Nova shows a picture only where the firmware does. Much firmware lights one monitor,
+  or shows the same picture on all of them; then there is one monitor for Nova. No hot-plugging, no resolution changes, one
+  scale (the main monitor's) for all, no arrangement above/below. Tried with two emulated graphics cards, not on a real PC.
+
 ## Accounts and first-run setup (2026-12-28)
 
 * **Setup:** Welcome, Browser, Apps, Personalize (with a preview), Tips, Account, Ready. It is drawn over the desktop and
   takes the keyboard, so nothing typed there reaches the shell. With a password set it waits behind the lock screen.
-* **Password:** at least 8 characters, typed twice, show/hide, a strength hint; the stored record is unchanged (stage 11).
+* **Password:** at least 3 characters (since 0.2.0; under 8 it is called weak), typed twice, show/hide, a strength hint; the stored record is unchanged (stage 11).
   New records go to a `~` copy first, so a power cut leaves the old or the new one. **A damaged password file locks the
   desktop**: the recovery key or a password built into the kernel opens it.
 * **Recovery key:** 24 characters from an alphabet without look-alikes (120 random bits), shown once. It counts only after

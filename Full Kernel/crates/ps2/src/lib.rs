@@ -101,6 +101,68 @@ impl Decoder {
     }
 }
 
+/// Mouse events waiting to be handled, oldest first. Movements that follow each other with the same buttons
+/// down become one event, so the desktop draws once for all of them however fast the mouse reports. Should
+/// the queue still fill up, the oldest is dropped: a pointer that lags is worse than one that skips.
+pub struct MouseQueue {
+    buf: [MouseEvent; 64],
+    head: usize,
+    len: usize,
+    /// The buttons of the event taken out last.
+    held: Buttons,
+}
+
+impl MouseQueue {
+    pub const fn new() -> Self {
+        Self { buf: [MouseEvent { dx: 0, dy: 0, wheel: 0, buttons: Buttons(0) }; 64], head: 0, len: 0, held: Buttons(0) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn push(&mut self, ev: MouseEvent) {
+        let cap = self.buf.len();
+        if self.len > 0 {
+            let last = (self.head + self.len - 1) % cap;
+            let before = if self.len > 1 { self.buf[(last + cap - 1) % cap].buttons } else { self.held };
+            let tail = &mut self.buf[last];
+            // Only a plain movement may grow: a press or release belongs to the place where it happened.
+            if before == tail.buttons
+                && tail.buttons == ev.buttons
+                && tail.wheel == 0
+                && ev.wheel == 0
+                && let (Some(dx), Some(dy)) = (tail.dx.checked_add(ev.dx), tail.dy.checked_add(ev.dy))
+            {
+                (tail.dx, tail.dy) = (dx, dy);
+                return;
+            }
+        }
+        if self.len == cap {
+            self.pop();
+        }
+        self.buf[(self.head + self.len) % cap] = ev;
+        self.len += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<MouseEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        let ev = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len();
+        self.len -= 1;
+        self.held = ev.buttons;
+        Some(ev)
+    }
+}
+
+impl Default for MouseQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What a mouse event changed about the pointer.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -155,6 +217,32 @@ mod tests {
 
     fn feed_all(d: &mut Decoder, bytes: &[u8]) -> std::vec::Vec<MouseEvent> {
         bytes.iter().filter_map(|&b| d.feed(b)).collect()
+    }
+
+    #[test]
+    fn waiting_movements_become_one_but_clicks_and_the_wheel_stay_in_place() {
+        let ev = |dx, dy, wheel, b| MouseEvent { dx, dy, wheel, buttons: Buttons(b) };
+        let mut q = MouseQueue::new();
+        for e in [ev(1, 2, 0, 0), ev(3, -5, 0, 0), ev(1, 0, 0, 1), ev(2, 0, 0, 1), ev(4, 1, 0, 1), ev(0, 0, 1, 1), ev(5, 0, 0, 1), ev(0, 0, 0, 0), ev(7, 0, 0, 0), ev(1, 0, 0, 0)] {
+            q.push(e);
+        }
+        let got: std::vec::Vec<_> = core::iter::from_fn(|| q.pop()).collect();
+        assert_eq!(got, [ev(4, -3, 0, 0), ev(1, 0, 0, 1), ev(6, 1, 0, 1), ev(0, 0, 1, 1), ev(5, 0, 0, 1), ev(0, 0, 0, 0), ev(8, 0, 0, 0)]);
+        // What was taken out last counts: this is a press, and the movement after it stays separate.
+        q.push(ev(0, 0, 0, 1));
+        q.push(ev(9, 0, 0, 1));
+        assert_eq!(q.pop(), Some(ev(0, 0, 0, 1)));
+        assert_eq!(q.pop(), Some(ev(9, 0, 0, 1)));
+        // A thousand reports before the desktop looks: nothing is lost, and sums never overflow.
+        for _ in 0..1000 {
+            q.push(ev(100, -1, 0, 1));
+        }
+        let (mut x, mut y, mut n) = (0i32, 0i32, 0);
+        while let Some(e) = q.pop() {
+            (x, y, n) = (x + e.dx as i32, y + e.dy as i32, n + 1);
+        }
+        assert_eq!((x, y), (100_000, -1000));
+        assert!(n <= 4);
     }
 
     #[test]

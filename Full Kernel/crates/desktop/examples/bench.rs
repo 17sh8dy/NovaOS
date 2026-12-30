@@ -31,6 +31,17 @@ fn main() {
     time("taskbar only", 400, || d.compose(&mut back, d.taskbar()));
     time("one window with its shadow", 40, || d.compose(&mut back, Rect::new(780, 220, 940, 680)));
     time("pointer-sized patch", 4000, || d.compose(&mut back, Rect::new(900, 400, 24, 36)));
+    // A rubber band 1500 x 900 pixels big, its corner moving back and forth.
+    d.pointer_moved(5, 1000);
+    d.press();
+    d.pointer_moved(1500, 60);
+    let mut i = 0;
+    time("move a big selection box", 200, || {
+        i += 1;
+        d.pointer_moved(1500 + i % 2 * 8, 60 + i % 2 * 5);
+        d.render(&mut back);
+    });
+    d.release();
     d.show_lock(nova_desktop::lock::Mode::Unlock);
     time("lock screen", 40, || d.compose(&mut back, all));
 }

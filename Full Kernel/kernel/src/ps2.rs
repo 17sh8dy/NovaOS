@@ -12,7 +12,7 @@
 use crate::log::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nova_kbd::Input;
-use nova_ps2::{Decoder, MouseEvent};
+use nova_ps2::{Decoder, MouseEvent, MouseQueue};
 use nova_x86::{inb, outb};
 
 const DATA: u16 = 0x60;
@@ -47,38 +47,8 @@ const SPIN: u32 = 200_000;
 
 static DECODER: SpinLock<Decoder> = SpinLock::new(Decoder::new(false));
 
-/// Events waiting for the main loop (oldest first). If it falls behind, the
-/// oldest are dropped: a pointer that lags is worse than one that skips.
-struct Queue {
-    buf: [MouseEvent; 64],
-    head: usize,
-    len: usize,
-}
-
-const NO_EVENT: MouseEvent = MouseEvent { dx: 0, dy: 0, wheel: 0, buttons: nova_ps2::Buttons(0) };
-static QUEUE: SpinLock<Queue> = SpinLock::new(Queue { buf: [NO_EVENT; 64], head: 0, len: 0 });
-
-impl Queue {
-    fn push(&mut self, ev: MouseEvent) {
-        let cap = self.buf.len();
-        if self.len == cap {
-            self.head = (self.head + 1) % cap; // drop the oldest
-            self.len -= 1;
-        }
-        self.buf[(self.head + self.len) % cap] = ev;
-        self.len += 1;
-    }
-
-    fn pop(&mut self) -> Option<MouseEvent> {
-        if self.len == 0 {
-            return None;
-        }
-        let ev = self.buf[self.head];
-        self.head = (self.head + 1) % self.buf.len();
-        self.len -= 1;
-        Some(ev)
-    }
-}
+/// Events waiting for the main loop.
+static QUEUE: SpinLock<MouseQueue> = SpinLock::new(MouseQueue::new());
 
 /// Typed input waiting for the shell (oldest first; the oldest are dropped
 /// if it falls behind).
@@ -219,6 +189,15 @@ pub fn pump() {
     }
 }
 
+/// Hands the shell a key nobody typed, whatever has the focus.
+pub fn type_to_shell(input: Input) {
+    KEYS.with(|k| k.push(input));
+    let w = KEY_WAITER.load(Ordering::SeqCst);
+    if w != usize::MAX {
+        crate::sched::unpark(w);
+    }
+}
+
 /// Typed input from another keyboard (USB): queued for the shell like PS/2 keys.
 pub fn push_typed(input: Input) {
     let w = KEY_WAITER.load(Ordering::SeqCst);
@@ -244,7 +223,7 @@ pub fn pop() -> Option<MouseEvent> {
 }
 
 pub fn has_events() -> bool {
-    QUEUE.with(|q| q.len > 0)
+    QUEUE.with(|q| !q.is_empty())
 }
 
 pub struct MouseInfo {

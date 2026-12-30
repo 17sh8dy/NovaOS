@@ -524,6 +524,14 @@ fn refresh_system() {
     gui::with(|g| g.render_system(&lines));
 }
 
+/// Opens the Terminal; one that was closed starts with a clear screen.
+fn show_terminal() {
+    if gui::with(|g| g.desk.state(TERMINAL)).flatten() == Some(nova_desktop::State::Closed) {
+        crate::shell::fresh_screen();
+    }
+    gui::with(|g| g.show(TERMINAL));
+}
+
 fn open_app(id: u32) {
     if id == BROWSER {
         open_browser();
@@ -536,7 +544,11 @@ fn open_app(id: u32) {
         log_controls(FILES);
         return;
     }
-    gui::with(|g| g.show(id));
+    if id == TERMINAL {
+        show_terminal();
+    } else {
+        gui::with(|g| g.show(id));
+    }
     log_geometry(id, "opened");
     match id {
         FILES => {
@@ -567,7 +579,7 @@ fn open_browser() {
         facts_changed();
         return;
     };
-    gui::with(|g| g.show(TERMINAL));
+    show_terminal();
     match process::spawn(&path, "") {
         Ok((pid, _)) => kprintln!("browser: {name} started ({path}, process {pid})"),
         Err(e) => {
@@ -643,6 +655,7 @@ fn facts() -> Facts {
         browsers: crate::system::browsers().into_iter().map(|(n, _)| n).collect(),
         setup_open: crate::system::progress().later,
         about,
+        monitors: gui::with(|g| g.desk.monitors().iter().map(|m| (m.w, m.h)).collect()).unwrap_or_default(),
     }
 }
 
@@ -718,8 +731,18 @@ fn apply(s: &Settings) {
         gui::set_clock(&format_clock(&t));
     }
     let h = hour();
+    let main = || gui::with(|g| (g.desk.monitors().to_vec(), g.desk.main_rect()));
+    let before = main();
     if gui::with(|g| g.apply_look(s, h)) == Some(true) {
         refresh_system();
+    }
+    if main() != before {
+        // Maximised windows got the size of what their monitor has room for now.
+        for a in &nova_desktop::catalog::APPS {
+            if gui::with(|g| g.desk.is_maximized(a.id)) == Some(true) {
+                rerender(a.id);
+            }
+        }
     }
     facts_changed();
 }
@@ -1169,7 +1192,6 @@ pub fn run(irq_mode: bool) -> ! {
     let mut clock_logged = false;
     let mut last_hour = hour();
 
-    log_geometry(TERMINAL, "open");
     // Where the icons are (centre and size), for the tests.
     let icons = gui::with(|g| {
         (0..g.desk.icons().len())

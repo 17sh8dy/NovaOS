@@ -118,7 +118,7 @@ impl Desktop {
         let h = 66 * u + (apps + 3) / 4 * 92 * u + 58 * u;
         let w = 408 * u;
         let l = self.launcher();
-        let x = if self.look.taskbar_center { (self.w - w) / 2 } else { l.x + 4 * u };
+        let x = if self.look.taskbar_center { self.main_rect().x + (self.main_rect().w - w) / 2 } else { l.x + 4 * u };
         Rect::new(x, self.taskbar().y - h - 10 * u, w, h)
     }
 
@@ -190,7 +190,7 @@ impl Desktop {
         self.popup.as_ref().map_or(Rect::default(), |p| Rect::new(p.rect.x + 5 * u, p.rect.y + 5 * u + i as i32 * 34 * u, p.rect.w - 10 * u, 34 * u))
     }
 
-    /// Opens a menu with its corner at (x, y), moved so that it fits on the screen.
+    /// Opens a menu with its corner at (x, y), moved so that it fits on that monitor.
     pub fn open_popup(&mut self, items: Vec<Item>, x: i32, y: i32) {
         self.close_popup();
         if items.is_empty() {
@@ -199,7 +199,8 @@ impl Desktop {
         let u = self.m.u;
         let w = items.iter().map(|i| label_width(Face::Body, u, &i.label)).max().unwrap_or(0) + icon_side(18, u) + 52 * u;
         let h = items.len() as i32 * 34 * u + 10 * u;
-        let rect = Rect::new(x.min(self.w - w - 4 * u).max(0), if y + h > self.h - 4 * u { (y - h).max(0) } else { y }, w, h);
+        let on = self.monitor_at(x);
+        let rect = Rect::new(x.min(on.right() - w - 4 * u).max(on.x), if y + h > on.bottom() - 4 * u { (y - h).max(on.y) } else { y }, w, h);
         let area = self.overlay_area(rect);
         self.cross(area, FADE_MS);
         self.popup = Some(Popup { rect, items, sel: None });
@@ -349,7 +350,7 @@ impl Desktop {
 
     pub fn toast_rect(&self) -> Rect {
         let u = self.m.u;
-        Rect::new(self.w - 352 * u, self.taskbar().y - 90 * u, 340 * u, 78 * u)
+        Rect::new(self.taskbar().right() - 352 * u, self.taskbar().y - 90 * u, 340 * u, 78 * u)
     }
 
     fn show_toast(&mut self) {
@@ -384,7 +385,7 @@ impl Desktop {
     pub fn panel_rect(&self) -> Rect {
         let u = self.m.u;
         let (w, h) = (360 * u, 496 * u);
-        Rect::new(self.w - w - 10 * u, (self.taskbar().y - h - 10 * u).max(0), w, h)
+        Rect::new(self.taskbar().right() - w - 10 * u, (self.taskbar().y - h - 10 * u).max(0), w, h)
     }
 
     pub(crate) fn panel_area(&self) -> Rect {

@@ -556,6 +556,163 @@ fn dragging_a_rubber_band_selects_what_it_touches_in_any_direction() {
 }
 
 #[test]
+fn a_big_rubber_band_costs_hardly_more_to_move_than_a_small_one() {
+    let mut d = Desktop::new(1920, 1080, "test");
+    d.set_icons(vec![(10, String::from("Terminal")), (11, String::from("Files"))]);
+    let mut back = Canvas::new(1920, 1080, 0);
+    d.render(&mut back);
+    press_at(&mut d, 5, 5);
+    d.pointer_moved(1500, 900);
+    d.render(&mut back);
+    // Growing, shrinking, crossing an icon's edge and turning over the anchor: always exactly the full picture.
+    for (x, y) in [(1507, 906), (1490, 903), (1490, 860), (60, 60), (70, 66), (2, 3), (900, 700), (905, 690)] {
+        d.pointer_moved(x, y);
+        let area: i64 = d.damage.iter().map(|r| r.area()).sum();
+        if x > 1400 {
+            assert!(area < 200_000, "{area} pixels redrawn to move the corner of a 1500x900 box a little");
+        }
+        d.render(&mut back);
+        let mut fresh = Canvas::new(1920, 1080, 0);
+        d.scene(&mut fresh, d.screen());
+        assert!(back.pixels() == fresh.pixels(), "leftovers after moving to ({x}, {y})");
+    }
+    d.release();
+    d.render(&mut back);
+    let mut fresh = Canvas::new(1920, 1080, 0);
+    d.scene(&mut fresh, d.screen());
+    assert!(back.pixels() == fresh.pixels());
+}
+
+#[test]
+fn resizing_redraws_only_around_the_outline() {
+    let mut d = Desktop::new(1920, 1080, "test");
+    d.add_window(1, "One", (900, 600), (100, 100), RED);
+    d.set_resizable(1, true);
+    let mut back = Canvas::new(1920, 1080, 0);
+    d.render(&mut back);
+    let r = d.window(1).unwrap().rect;
+    press_at(&mut d, r.right() - 2, r.bottom() - 2);
+    d.render(&mut back);
+    for step in [4, 11, 7, -30, 200] {
+        d.pointer_moved(r.right() + step, r.bottom() + step);
+        d.render(&mut back);
+        let mut fresh = Canvas::new(1920, 1080, 0);
+        d.scene(&mut fresh, d.screen());
+        assert!(back.pixels() == fresh.pixels(), "leftovers at {step}");
+    }
+}
+
+// ---- Several monitors ----
+
+/// A 1280x800 main monitor and a lower 1024x600 one to its right.
+fn two_monitors() -> Desktop {
+    let mut d = Desktop::with_monitors(&[(1280, 800), (1024, 600)], "test");
+    d.set_icons(vec![(10, String::from("Terminal")), (11, String::from("Files"))]);
+    d.set_menu(vec![(String::from("One"), 1)]);
+    d.add_window(1, "One", (300, 200), (200, 100), RED);
+    d.set_resizable(1, true);
+    d
+}
+
+fn on_main(d: &Desktop) {
+    let m = d.main_rect();
+    let mut parts = vec![d.taskbar(), d.launcher(), d.tray(), d.menu_rect(), d.panel_rect(), d.toast_rect(), d.setup_rect(), Lock::card(&d.m, m)];
+    parts.extend((0..2).map(|i| d.icon_rect(i)));
+    for r in parts {
+        assert_eq!(m.intersect(&r), r, "{r:?} is not all on the main monitor {m:?}");
+    }
+}
+
+#[test]
+fn icons_taskbar_and_cards_are_on_the_main_monitor_only() {
+    let mut d = two_monitors();
+    assert_eq!(d.monitors(), [Rect::new(0, 0, 1280, 800), Rect::new(1280, 0, 1024, 600)]);
+    assert_eq!((d.width(), d.height()), (2304, 800));
+    on_main(&d);
+    d.apply_look(&Settings { main_monitor: 1, ..Settings::default() }, 12);
+    assert_eq!(d.main_rect(), Rect::new(1280, 0, 1024, 600));
+    on_main(&d);
+    d.apply_look(&Settings { main_monitor: 1, taskbar_center: true, ..Settings::default() }, 12);
+    on_main(&d);
+    // The other way round: the second monitor is now on the left.
+    d.apply_look(&Settings { main_monitor: 1, monitors_swapped: true, ..Settings::default() }, 12);
+    assert_eq!(d.monitors(), [Rect::new(1024, 0, 1280, 800), Rect::new(0, 0, 1024, 600)]);
+    on_main(&d);
+    // A main monitor that is not there any more: the first one.
+    d.apply_look(&Settings { main_monitor: 3, ..Settings::default() }, 12);
+    assert_eq!(d.main_rect(), Rect::new(0, 0, 1280, 800));
+}
+
+#[test]
+fn the_pointer_never_leaves_the_monitors() {
+    let d = two_monitors();
+    assert_eq!(d.confine((1270, 300), (1300, 300)), (1300, 300), "across the edge");
+    assert_eq!(d.confine((1270, 700), (1300, 700)), (1279, 700), "nothing is beside the lower part of the taller one");
+    assert_eq!(d.confine((1400, 590), (1400, 650)), (1400, 599), "the lower monitor ends there");
+    assert_eq!(d.confine((5, 5), (-20, -20)), (0, 0));
+    assert_eq!(d.confine((2300, 5), (2400, 5)), (2303, 5));
+}
+
+#[test]
+fn windows_move_between_monitors_and_fill_the_one_they_are_on() {
+    let mut d = two_monitors();
+    d.move_window(1, 1500, 100);
+    assert_eq!(d.window(1).unwrap().rect.x, 1500);
+    d.move_window(1, 1500, 5000);
+    assert_eq!(d.window(1).unwrap().rect.y, 600 - d.m.title_h, "its title bar can still be reached");
+    d.move_window(1, 1500, 100);
+    assert!(d.toggle_maximize(1));
+    assert_eq!(d.window(1).unwrap().rect, Rect::new(1280, 0, 1024, 600), "no taskbar on this one");
+    d.toggle_maximize(1);
+    d.move_window(1, 300, 100);
+    d.toggle_maximize(1);
+    assert_eq!(d.window(1).unwrap().rect, d.work_area());
+    d.toggle_maximize(1);
+    // Swapping the monitors takes the window along with its monitor.
+    let x = d.window(1).unwrap().rect.x;
+    d.apply_look(&Settings { monitors_swapped: true, ..Settings::default() }, 12);
+    assert_eq!(d.window(1).unwrap().rect.x, x + 1024);
+    // A maximised window makes room when its monitor becomes the main one, and the pointer stays on its monitor.
+    d.toggle_maximize(1);
+    d.pointer_moved(100, 50); // the second monitor is on the left now
+    d.apply_look(&Settings { monitors_swapped: true, main_monitor: 1, ..Settings::default() }, 12);
+    assert_eq!(d.window(1).unwrap().rect, Rect::new(1024, 0, 1280, 800), "no taskbar there any more");
+    d.apply_look(&Settings::default(), 12);
+    assert_eq!(d.window(1).unwrap().rect, d.work_area());
+    assert_eq!(d.pointer(), (1380, 50));
+    d.toggle_maximize(1);
+    // A closed window opens on the new main monitor.
+    d.close(1);
+    d.apply_look(&Settings { monitors_swapped: true, main_monitor: 1, ..Settings::default() }, 12);
+    let r = d.window(1).unwrap().rect;
+    assert_eq!(d.main_rect().intersect(&r), r);
+}
+
+#[test]
+fn both_monitors_have_a_wallpaper_and_compose_the_same_in_pieces() {
+    let mut d = two_monitors();
+    d.move_window(1, 1150, 100); // half on each
+    let (w, h) = (d.width() as usize, d.height() as usize);
+    let mut whole = Canvas::new(w, h, 0);
+    d.compose(&mut whole, d.screen());
+    let mut pieces = Canvas::new(w, h, 0);
+    for m in d.monitors().to_vec() {
+        d.compose(&mut pieces, m);
+        assert!((0..m.w / 40).any(|i| whole.get(m.x + i * 40, 500).unwrap() != 0), "a black monitor");
+    }
+    for m in d.monitors() {
+        for y in m.y..m.bottom() {
+            assert_eq!(whole.span(m.x as usize, y as usize, m.w as usize), pieces.span(m.x as usize, y as usize, m.w as usize));
+        }
+    }
+    // A right-click menu near the bottom of the lower monitor stays on it.
+    d.pointer_moved(2290, 590);
+    d.press_right();
+    let pop = d.popup.as_ref().unwrap().rect;
+    assert_eq!(d.monitors()[1].intersect(&pop), pop);
+}
+
+#[test]
 fn a_plain_click_on_the_wallpaper_is_not_a_drag_and_windows_block_the_band() {
     let mut d = icon_desk();
     // Two pixels of jitter stays a click: nothing is drawn or selected.
