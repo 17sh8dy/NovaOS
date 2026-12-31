@@ -282,7 +282,7 @@ pub enum Edit {
     Nothing,
 }
 
-const HISTORY: usize = 32;
+const HISTORY: usize = 200;
 
 /// Edits one line of input, with history on Up/Down.
 #[derive(Default)]
@@ -304,6 +304,11 @@ impl LineEditor {
 
     pub fn text(&self) -> String {
         self.line.iter().collect()
+    }
+
+    /// What was entered before, the oldest first.
+    pub fn history(&self) -> &[String] {
+        &self.history
     }
 
     /// Cursor position as a char index into the text.

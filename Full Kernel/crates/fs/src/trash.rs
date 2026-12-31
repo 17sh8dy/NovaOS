@@ -69,26 +69,75 @@ fn child(dir: &str, name: &str) -> String {
     if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
 }
 
-/// Copies a file or a whole folder.
-fn copy_tree(v: &mut Vfs, src: &str, dst: &str) -> Result<(), String> {
+/// Copies a file or a whole folder; no single file may be larger than `max`.
+fn copy_tree(v: &mut Vfs, src: &str, dst: &str, max: u64) -> Result<(), String> {
     let st = v.stat(src).map_err(err)?;
     if st.kind == NodeKind::Dir {
         v.mkdir(dst).map_err(err)?;
         for e in v.readdir(src).map_err(err)? {
-            copy_tree(v, &child(src, &e.name), &child(dst, &e.name))?;
+            copy_tree(v, &child(src, &e.name), &child(dst, &e.name), max)?;
         }
         Ok(())
     } else {
-        if st.size > MAX_FILE {
-            return Err(format!("{src} is too big for the bin ({} MiB); use rm in the shell", st.size >> 20));
+        if st.size > max {
+            return Err(format!("{src} is too big for that ({} MiB)", st.size >> 20));
         }
         let data = v.read_file(src).map_err(err)?;
         v.write_file(dst, &data).map_err(err)
     }
 }
 
+/// Where something goes when it is copied to `dst`: into it, if that is a folder. Checks that it can.
+fn target(v: &mut Vfs, src: &str, dst: &str) -> Result<(String, String), String> {
+    let (from, mut to) = (components(src).map_err(err)?, components(dst).map_err(err)?);
+    let Some(name) = from.last() else { return Err(String::from("not the whole file system")) };
+    v.stat(src).map_err(err)?;
+    if v.stat(dst).is_ok_and(|s| s.kind == NodeKind::Dir) {
+        to.push(name.clone());
+    }
+    if to.starts_with(&from) {
+        return Err(String::from("source and target are the same"));
+    }
+    let (from, to) = (format!("/{}", from.join("/")), format!("/{}", to.join("/")));
+    if v.stat(&to).is_ok_and(|s| s.kind == NodeKind::Dir) {
+        return Err(format!("{to} already exists"));
+    }
+    Ok((from, to))
+}
+
+/// The largest file [`copy`] and [`rename`] take.
+const MAX_COPY: u64 = 128 << 20;
+
+/// Copies a file or a whole folder to `dst` (into it, if that is a folder). Returns where it is.
+pub fn copy(v: &mut Vfs, src: &str, dst: &str) -> Result<String, String> {
+    let (from, to) = target(v, src, dst)?;
+    copy_tree(v, &from, &to, MAX_COPY)?;
+    Ok(to)
+}
+
+/// Moves (or renames) a file or a whole folder. The original goes only after the copy is complete.
+pub fn rename(v: &mut Vfs, src: &str, dst: &str) -> Result<String, String> {
+    let (from, to) = target(v, src, dst)?;
+    if is_mount_or_holds_one(v, &from) || v.holds_guarded(&from) || v.holds_kept(&from) {
+        return Err(String::from("Nova needs this to run, so it cannot be moved"));
+    }
+    let there = v.stat(&to).is_ok();
+    if let Err(e) = copy_tree(v, &from, &to, MAX_COPY) {
+        if !there {
+            let _ = remove_tree(v, &to);
+        }
+        return Err(e);
+    }
+    remove_tree(v, &from)?;
+    Ok(to)
+}
+
 /// Deletes a file or a whole folder.
 pub fn remove_tree(v: &mut Vfs, path: &str) -> Result<(), String> {
+    // Checked before anything inside goes. (The bin's own folder is kept, its items are not.)
+    if v.holds_kept(path) || v.holds_guarded(path) {
+        return Err(String::from("Nova needs this to run, so it cannot be deleted"));
+    }
     if v.stat(path).map_err(err)?.kind == NodeKind::Dir {
         for e in v.readdir(path).map_err(err)? {
             remove_tree(v, &child(path, &e.name))?;
@@ -102,6 +151,16 @@ fn is_mount_or_holds_one(v: &mut Vfs, path: &str) -> bool {
     v.mounts().iter().any(|m| m.path == path || m.path.starts_with(&prefix))
 }
 
+/// Something in the bin, and where it was.
+pub struct Item {
+    pub name: String,
+    pub origin: String,
+}
+
+pub fn list(v: &mut Vfs) -> Vec<Item> {
+    read_index(v).into_iter().map(|(name, origin)| Item { name, origin }).collect()
+}
+
 /// Moves `path` into the bin. Returns the name it has there.
 pub fn trash(v: &mut Vfs, path: &str) -> Result<String, String> {
     let comps = components(path).map_err(err)?;
@@ -113,7 +172,7 @@ pub fn trash(v: &mut Vfs, path: &str) -> Result<String, String> {
     if is_mount_or_holds_one(v, &full) {
         return Err(String::from("a mounted drive or folder cannot be deleted"));
     }
-    if v.holds_guarded(&full) {
+    if v.holds_guarded(&full) || v.holds_kept(&full) {
         return Err(String::from("Nova needs this to run, so it cannot be deleted"));
     }
     v.stat(&full).map_err(err)?;
@@ -128,7 +187,7 @@ pub fn trash(v: &mut Vfs, path: &str) -> Result<String, String> {
         n += 1;
     }
     let dest = child(DIR, &name);
-    if let Err(e) = copy_tree(v, &full, &dest) {
+    if let Err(e) = copy_tree(v, &full, &dest, MAX_FILE) {
         let _ = remove_tree(v, &dest);
         return Err(e);
     }
@@ -149,7 +208,7 @@ pub fn restore(v: &mut Vfs, name: &str) -> Result<String, String> {
         return Err(format!("{origin} already exists; move or rename it first"));
     }
     make_parents(v, &origin)?;
-    if let Err(e) = copy_tree(v, &src, &origin) {
+    if let Err(e) = copy_tree(v, &src, &origin, MAX_COPY) {
         let _ = remove_tree(v, &origin);
         return Err(e);
     }
@@ -174,6 +233,33 @@ pub fn empty(v: &mut Vfs) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copies_and_moves() {
+        let mut v = vfs_for_moves();
+        assert_eq!(copy(&mut v, "/a", "/b"), Ok(String::from("/b")));
+        assert_eq!(rename(&mut v, "/b", "/dir"), Ok(String::from("/dir/b")));
+        assert!(v.stat("/b").is_err());
+        assert_eq!(rename(&mut v, "/dir", "/new"), Ok(String::from("/new")));
+        assert_eq!(v.read_file("/new/b").unwrap(), b"text");
+        assert_eq!(copy(&mut v, "/new", "/other"), Ok(String::from("/other")));
+        for (from, to) in [("/a", "/a"), ("/new", "/new/in"), ("/new", "/new"), ("/nothing", "/x"), ("/", "/x"), ("/a", "/none/x"), ("/kept", "/x")] {
+            assert!(rename(&mut v, from, to).is_err(), "{from} {to}");
+        }
+        assert_eq!(v.read_file("/a").unwrap(), b"text", "the original survives what does not work");
+        assert!(v.stat("/new/b").is_ok() && v.stat("/kept").is_ok() && v.stat("/x").is_err());
+    }
+
+    fn vfs_for_moves() -> Vfs {
+        let mut v = Vfs::new();
+        v.mount("/", alloc::boxed::Box::new(crate::tmpfs::TmpFs::new(1 << 20))).unwrap();
+        v.write_file("/a", b"text").unwrap();
+        for d in ["/dir", "/kept"] {
+            v.mkdir(d).unwrap();
+        }
+        v.keep("/kept", true);
+        v
+    }
     use crate::RamDisk;
     use crate::novafs::NovaFs;
     use crate::tmpfs::TmpFs;

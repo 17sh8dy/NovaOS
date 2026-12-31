@@ -77,6 +77,11 @@ impl Dec {
         Self::checked(Some(div_round(n, o.0)))
     }
 
+    /// What is left over after dividing by `o` (not zero) a whole number of times; the sign of `self`.
+    pub fn rest(self, o: Dec) -> Dec {
+        Dec(self.0 % o.0)
+    }
+
     pub fn sqrt(self) -> Option<Dec> {
         if self.0 < 0 {
             return None;

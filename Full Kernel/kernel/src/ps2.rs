@@ -96,6 +96,17 @@ pub fn pop_key() -> Option<Input> {
     KEYS.with(|k| k.pop())
 }
 
+/// Is there a Ctrl+C among the keys waiting for the shell? It is taken out, with everything typed before it.
+pub fn take_interrupt() -> bool {
+    KEYS.with(|k| {
+        let Some(n) = k.position(|i| i.ctrl && i.action == nova_kbd::Action::Char('c')) else { return false };
+        for _ in 0..=n {
+            k.pop();
+        }
+        true
+    })
+}
+
 /// The oldest key typed into a desktop window other than the Terminal.
 pub fn pop_ui_key() -> Option<Input> {
     UI_KEYS.with(|k| k.pop())
@@ -111,6 +122,10 @@ pub fn set_terminal_focus(focused: bool) {
 }
 
 impl KeyQueue {
+    fn position(&self, f: impl Fn(&Input) -> bool) -> Option<usize> {
+        (0..self.len).find(|i| self.buf[(self.head + i) % self.buf.len()].as_ref().is_some_and(&f))
+    }
+
     fn pop(&mut self) -> Option<Input> {
         if self.len == 0 {
             return None;

@@ -7,8 +7,16 @@
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt;
+use nova_sh::eval::Entry;
+
+mod heap;
+pub mod tool;
 
 pub mod nr {
     pub const EXIT: u64 = 0;
@@ -34,6 +42,8 @@ pub mod nr {
     pub const GETCWD: u64 = 20;
     pub const READLINE: u64 = 21;
     pub const CTL: u64 = 22;
+    pub const CTL_TEXT: u64 = 23;
+    pub const INTERRUPTED: u64 = 24;
 }
 
 /// `open` flags.
@@ -53,6 +63,10 @@ pub mod errno {
     pub const ECHILD: i64 = 10;
     pub const ENOTDIR: i64 = 20;
     pub const EACCES: i64 = 13;
+    pub const EEXIST: i64 = 17;
+    pub const EISDIR: i64 = 21;
+    pub const ENOSPC: i64 = 28;
+    pub const ENOTEMPTY: i64 = 39;
     pub const EPIPE: i64 = 32;
     pub const EFAULT: i64 = 14;
     pub const EINVAL: i64 = 22;
@@ -174,10 +188,45 @@ pub fn readline(prompt: &str, buf: &mut [u8]) -> i64 {
     unsafe { syscall4(nr::READLINE, prompt.as_ptr() as u64, prompt.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64) }
 }
 
-/// Asks the kernel to run one of its system commands (`disks`, `mem`, `ps`, ...).
+/// Asks the kernel to run one of its system commands (`disks`, `mem`, `ps`, ...): 0, 1 if it failed, 127 if
+/// there is none of that name.
 pub fn ctl(command: &str) -> i64 {
     // SAFETY: the kernel checks the pointer and length.
     unsafe { syscall3(nr::CTL, command.as_ptr() as u64, command.len() as u64, 0) }
+}
+
+/// Like [`ctl`], but what the command prints is returned instead of shown (64 KiB at most).
+pub fn ctl_text(command: &str) -> (i64, String) {
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    // SAFETY: the kernel checks both buffers.
+    let r = unsafe { syscall4(nr::CTL_TEXT, command.as_ptr() as u64, command.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if r < 0 {
+        return (1, String::new());
+    }
+    // The length, and the status above it.
+    buf.truncate(r as usize & 0xFFFF_FFFF);
+    (r >> 32, String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Was Ctrl+C pressed in the Terminal since this was last asked? (What was typed before it is forgotten.)
+pub fn interrupted() -> bool {
+    // SAFETY: no arguments.
+    unsafe { syscall3(nr::INTERRUPTED, 0, 0, 0) == 1 }
+}
+
+/// What is in a folder.
+pub fn list(path: &str) -> Result<Vec<Entry>, i64> {
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let n = readdir(path, &mut buf);
+    if n < 0 {
+        return Err(n);
+    }
+    let entry = |l: &str| match l.split_once(' ')? {
+        ("d", name) => Some(Entry { name: String::from(name), dir: true, size: 0 }),
+        ("f", rest) => rest.rsplit_once(' ').map(|(name, size)| Entry { name: String::from(name), dir: false, size: size.parse().unwrap_or(0) }),
+        _ => None,
+    };
+    Ok(core::str::from_utf8(&buf[..n as usize]).unwrap_or("").lines().filter_map(entry).collect())
 }
 
 /// Opens a file; returns a descriptor (>= 3) or -errno.
@@ -360,6 +409,10 @@ pub fn error_text(e: i64) -> &'static str {
         errno::ENOENT => "no such file or directory",
         errno::EACCES => "permission denied",
         errno::ENOTDIR => "not a directory",
+        errno::EISDIR => "is a directory",
+        errno::EEXIST => "already exists",
+        errno::ENOTEMPTY => "directory not empty",
+        errno::ENOSPC => "no space left",
         errno::EINVAL => "invalid argument",
         errno::ENOMEM => "out of memory",
         errno::EPIPE => "broken pipe",

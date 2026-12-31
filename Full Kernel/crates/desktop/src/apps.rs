@@ -15,6 +15,8 @@ pub struct Entry {
     pub name: String,
     pub dir: bool,
     pub size: u64,
+    /// Nova needs it: it cannot be deleted.
+    pub kept: bool,
 }
 
 /// Keyboard navigation in a list.
@@ -100,6 +102,8 @@ pub struct FilesView {
     error: Option<String>,
     preview_name: String,
     preview: Vec<String>,
+    /// The previewed file is a picture: a small version of it.
+    picture: Option<Canvas>,
     /// Folders visited before this one (most recent last) and the ones undone by going back.
     back: Vec<String>,
     forward: Vec<String>,
@@ -123,7 +127,7 @@ pub const PREVIEW_BYTES: usize = 4096;
 
 impl FilesView {
     pub fn new(scale: i32, u: i32) -> Self {
-        Self { path: String::from("/"), entries: Vec::new(), selected: 0, scroll: 0, error: None, preview_name: String::new(), preview: Vec::new(), back: Vec::new(), forward: Vec::new(), jumping: false, p: Palette::default(), compact: false, one_click: false, now_ms: 0, opened: None, scale, u }
+        Self { path: String::from("/"), entries: Vec::new(), selected: 0, scroll: 0, error: None, preview_name: String::new(), preview: Vec::new(), picture: None, back: Vec::new(), forward: Vec::new(), jumping: false, p: Palette::default(), compact: false, one_click: false, now_ms: 0, opened: None, scale, u }
     }
 
     fn row_h(&self) -> i32 {
@@ -175,11 +179,10 @@ impl FilesView {
         self.path = String::from(path);
         self.selected = 0;
         self.scroll = 0;
-        self.preview.clear();
-        self.preview_name.clear();
+        self.clear_preview();
         self.entries.clear();
         if path != "/" {
-            self.entries.push(Entry { name: String::from(".."), dir: true, size: 0 });
+            self.entries.push(Entry { name: String::from(".."), dir: true, size: 0, kept: true });
         }
         match listing {
             Ok(mut list) => {
@@ -194,9 +197,37 @@ impl FilesView {
         }
     }
 
+    fn clear_preview(&mut self) {
+        self.preview.clear();
+        self.preview_name.clear();
+        self.picture = None;
+    }
+
+    /// A small version of the picture file called `name`, if that is still the one being previewed.
+    pub fn set_picture(&mut self, name: &str, pic: Result<Canvas, String>) {
+        if self.preview_name != name {
+            return;
+        }
+        match pic {
+            Ok(c) => self.picture = Some(c),
+            Err(e) => self.preview = alloc::vec![e],
+        }
+    }
+
+    /// The path of the file (not a folder) at (x, y): what a drag that starts there takes along.
+    pub fn file_at(&self, x: i32, y: i32, w: i32, h: i32) -> Option<String> {
+        let l = self.list_area(w, h);
+        if self.in_trash() || !l.contains(x, y) {
+            return None;
+        }
+        let e = self.entries.get(self.scroll + ((y - l.y) / self.row_h()) as usize).filter(|e| !e.dir)?;
+        Some(join(&self.path, &e.name))
+    }
+
     /// The first bytes of the selected file (or why they could not be read).
     pub fn set_preview(&mut self, name: &str, data: Result<Vec<u8>, String>) {
         self.preview_name = String::from(name);
+        self.picture = None;
         self.preview = match data {
             Ok(bytes) if bytes.contains(&0) => alloc::vec![String::from("(binary file)")],
             Ok(bytes) => String::from_utf8_lossy(&bytes[..bytes.len().min(PREVIEW_BYTES)])
@@ -238,9 +269,9 @@ impl FilesView {
         self.path == TRASH
     }
 
-    /// The real (not `..`) selected entry's full path.
+    /// The full path of the selected entry, if it can be deleted.
     fn selected_path(&self) -> Option<String> {
-        let e = self.entries.get(self.selected).filter(|e| e.name != "..")?;
+        let e = self.entries.get(self.selected).filter(|e| !e.kept)?;
         Some(join(&self.path, &e.name))
     }
 
@@ -264,7 +295,8 @@ impl FilesView {
             Btn::Back => self.can_go_back(),
             Btn::Forward => self.can_go_forward(),
             Btn::Up => self.path != "/",
-            Btn::Delete | Btn::Restore => self.entries.get(self.selected).is_some_and(|e| e.name != ".."),
+            Btn::Delete => self.selected_path().is_some(),
+            Btn::Restore => self.entries.get(self.selected).is_some_and(|e| e.name != ".."),
             Btn::Empty => self.entries.iter().any(|e| e.name != ".."),
         }
     }
@@ -329,8 +361,7 @@ impl FilesView {
         }
         let e = &self.entries[i];
         if e.dir {
-            self.preview.clear();
-            self.preview_name.clear();
+            self.clear_preview();
             None
         } else {
             Some(Request::Preview(join(&self.path, &e.name)))
@@ -406,6 +437,11 @@ impl FilesView {
         }
     }
 
+    /// What is listed, from the top.
+    pub fn names(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.name.clone()).collect()
+    }
+
     /// Screen position (content coordinates) of the middle of row `i`, if visible.
     pub fn row_center(&self, i: usize, w: i32, h: i32) -> Option<(i32, i32)> {
         let l = self.list_area(w, h);
@@ -478,6 +514,14 @@ impl FilesView {
             c.label_center(mid.offset(0, 38 * u), Face::Small, u, p.dim, "Select a file to preview it", v);
         } else {
             c.label(v.x + 14 * u, v.y + 10 * u, Face::Strong, u, p.ink, &label_fit(Face::Strong, u, &self.preview_name, v.w - 28 * u), v);
+            let top = v.y + 18 * u + label_height(Face::Strong, u);
+            if let Some(pic) = &self.picture {
+                // As large as fits, in its own shape.
+                let (rw, rh) = ((v.w - 28 * u).max(1), (v.bottom() - top - 14 * u).max(1));
+                let (pw, ph) = (pic.width() as i32, pic.height() as i32);
+                let (w, h) = if pw * rh > ph * rw { (rw, (ph * rw / pw).max(1)) } else { ((pw * rh / ph).max(1), rh) };
+                c.blit_scaled(pic, Rect::new(v.x + 14 * u, top, w.min(pw * u), h.min(ph * u)), 6 * u, 255, true, v);
+            }
             let lh = text_height(s) + 2 * u;
             // Long lines wrap at the pane's width.
             let per_line = ((v.w - 28 * u) / nova_gfx::cell_size(s).0).max(1) as usize;
@@ -486,8 +530,8 @@ impl FilesView {
                 let n = chars.len().div_ceil(per_line).max(1);
                 (0..n).map(move |i| chars[(i * per_line).min(chars.len())..((i + 1) * per_line).min(chars.len())].iter().collect::<String>())
             });
-            for (k, row) in rows.enumerate() {
-                let y = v.y + 18 * u + label_height(Face::Strong, u) + k as i32 * lh;
+            for (k, row) in rows.enumerate().take(if self.picture.is_some() { 0 } else { usize::MAX }) {
+                let y = top + k as i32 * lh;
                 if y + lh > v.bottom() {
                     break;
                 }
@@ -530,7 +574,7 @@ mod tests {
     use std::vec;
 
     fn e(name: &str, dir: bool, size: u64) -> Entry {
-        Entry { name: String::from(name), dir, size }
+        Entry { name: String::from(name), dir, size, kept: false }
     }
 
     const W: i32 = 600;
@@ -540,6 +584,38 @@ mod tests {
         let mut v = FilesView::new(2, 1);
         v.set_listing("/docs", Ok(vec![e("b.txt", false, 5), e("sub", true, 0), e("a.txt", false, 20000)]));
         v
+    }
+
+    #[test]
+    fn what_nova_needs_has_no_way_to_be_deleted() {
+        let mut v = FilesView::new(2, 1);
+        v.set_listing("/", Ok(vec![Entry { kept: true, ..e("system", true, 0) }, e("mine", false, 1)]));
+        assert_eq!(v.key(Nav::Delete, H), None);
+        let (x, y) = v.button_center("delete", W).unwrap();
+        assert_eq!(v.click(x, y, W, H), None);
+        v.key(Nav::Down, H);
+        assert_eq!(v.key(Nav::Delete, H), Some(Request::Trash(String::from("/mine"))));
+        let (x, y) = v.row_center(1, W, H).unwrap();
+        assert_eq!(v.file_at(x, y, W, H).as_deref(), Some("/mine"));
+        let (x, y) = v.row_center(0, W, H).unwrap();
+        assert_eq!(v.file_at(x, y, W, H), None, "folders stay where they are");
+    }
+
+    #[test]
+    fn a_picture_is_previewed_unless_another_file_was_picked_meanwhile() {
+        let mut v = view();
+        v.set_preview("a.png", Ok(b"loading".to_vec()));
+        v.set_picture("b.png", Ok(Canvas::new(4, 4, 0xABCDEF)));
+        let shot = |v: &FilesView| {
+            let mut c = Canvas::new(W as usize, H as usize, 0);
+            v.render(&mut c);
+            c.pixels().contains(&0xABCDEF)
+        };
+        assert!(!shot(&v));
+        v.set_picture("a.png", Ok(Canvas::new(40, 40, 0xABCDEF)));
+        assert!(shot(&v));
+        v.set_preview("a.txt", Ok(b"text".to_vec()));
+        assert!(!shot(&v));
     }
 
     #[test]

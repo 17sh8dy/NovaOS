@@ -50,6 +50,8 @@ pub enum Kind {
     Swatch(Color, bool),
     /// A wallpaper to pick (its number).
     Paper(usize, bool),
+    /// A picture to pick; the view draws it.
+    Picture(bool),
     /// An entry of a side bar.
     Nav(bool),
     /// A large selectable area; the view draws what is inside it.
@@ -182,6 +184,11 @@ pub fn draw<A>(c: &mut Canvas, w: &Widget<A>, p: &Palette, u: i32, lit: u32, foc
                 paper.paint(&mut small);
                 c.blit_scaled(&small, inner, 6 * u, 255, false, clip);
             }
+            if on || lit > 0 {
+                c.ring(r, rad, 2 * u, if on { p.accent } else { mix(p.card, p.dim, lit) }, clip);
+            }
+        }
+        Kind::Picture(on) => {
             if on || lit > 0 {
                 c.ring(r, rad, 2 * u, if on { p.accent } else { mix(p.card, p.dim, lit) }, clip);
             }

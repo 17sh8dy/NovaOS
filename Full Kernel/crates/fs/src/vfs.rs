@@ -35,6 +35,10 @@ pub struct Vfs {
     mounts: Vec<Mount>,
     /// Files only [`Vfs::trusted`] code may open, create or remove.
     guarded: Vec<Vec<String>>,
+    /// Things nobody may remove: a folder itself, or (true) everything inside it as well.
+    kept: Vec<(Vec<String>, bool)>,
+    /// Folders inside a kept one whose files may go.
+    loose: Vec<Vec<String>>,
     trusted: bool,
 }
 
@@ -46,7 +50,7 @@ impl Default for Vfs {
 
 impl Vfs {
     pub const fn new() -> Self {
-        Self { mounts: Vec::new(), guarded: Vec::new(), trusted: false }
+        Self { mounts: Vec::new(), guarded: Vec::new(), kept: Vec::new(), loose: Vec::new(), trusted: false }
     }
 
     /// Protects a file: from now on everybody but [`Vfs::trusted`] code gets `Denied` when opening, creating or
@@ -57,6 +61,31 @@ impl Vfs {
         {
             self.guarded.push(c);
         }
+    }
+
+    /// Makes sure a folder (and with `whole` everything in it) stays: removing it is `Denied`, whoever asks and
+    /// whether or not it exists yet. Its files can still be read and written.
+    pub fn keep(&mut self, path: &str, whole: bool) {
+        if let Ok(c) = components(path) {
+            self.kept.push((c, whole));
+        }
+    }
+
+    /// What is directly inside `path` may be removed, although the folder around it is kept whole.
+    pub fn keep_not_inside(&mut self, path: &str) {
+        if let Ok(c) = components(path) {
+            self.loose.push(c);
+        }
+    }
+
+    fn is_kept(&self, c: &[String]) -> bool {
+        let loose = c.split_last().is_some_and(|(_, dir)| self.loose.iter().any(|l| l == dir));
+        self.kept.iter().any(|(k, whole)| k == c || (*whole && !loose && c.starts_with(k)))
+    }
+
+    /// Is `path` something that has to stay, or a folder with such a thing inside?
+    pub fn holds_kept(&self, path: &str) -> bool {
+        components(path).is_ok_and(|c| self.is_kept(&c) || self.kept.iter().any(|(k, _)| k.starts_with(&c)))
     }
 
     /// Runs `f` with the guarded files open to it: for the kernel's own account code.
@@ -187,6 +216,9 @@ impl Vfs {
         if self.mounts.iter().any(|m| m.comps == comps) {
             return Err(FsError::InvalidArgument);
         }
+        if !self.trusted && self.is_kept(&comps) {
+            return Err(FsError::Denied);
+        }
         let (dir, name) = self.parent(path)?;
         self.mounts[dir.mount].fs.unlink(dir.node, &name)
     }
@@ -303,6 +335,38 @@ mod tests {
         assert!(crate::trash::trash(&mut v, "/system/password").is_err());
         assert_eq!(v.trusted(|v| v.read_file("/system/password")).unwrap(), b"hash");
         assert_eq!(v.read_file("/system/password"), Err(FsError::Denied), "trust ends with the call");
+    }
+
+    #[test]
+    fn kept_things_cannot_be_removed_by_any_way() {
+        use crate::trash::{empty, remove_tree, trash};
+        let mut v = vfs();
+        for d in ["/system", "/system/browsers", "/documents", "/trash"] {
+            v.mkdir(d).unwrap();
+        }
+        v.write_file("/system/settings", b"a = 1").unwrap();
+        v.write_file("/system/browsers/x", b"/bin/x").unwrap();
+        v.write_file("/documents/note", b"mine").unwrap();
+        v.keep("/system", true);
+        v.keep_not_inside("/system/browsers");
+        v.keep("/documents", false);
+        v.keep("/trash", false);
+        for path in ["/system", "/system/settings", "/system/browsers", "/documents", "/tmp/../system/./settings"] {
+            assert!(matches!(v.remove(path), Err(FsError::Denied)), "{path}");
+            assert!(trash(&mut v, path).unwrap_err().contains("cannot be deleted"), "{path}");
+            assert!(remove_tree(&mut v, path).is_err(), "{path}");
+        }
+        assert_eq!(v.read_file("/system/settings").unwrap(), b"a = 1", "nothing in it was touched either");
+        v.write_file("/system/settings", b"a = 2").unwrap();
+        // What people make themselves goes away as always.
+        v.write_file("/documents/note", b"mine").unwrap();
+        trash(&mut v, "/documents/note").unwrap();
+        assert_eq!(empty(&mut v), Ok(1));
+        v.write_file("/system/browsers/x", b"/bin/x").unwrap();
+        v.remove("/system/browsers/x").unwrap();
+        assert!(v.stat("/trash").is_ok());
+        assert!(v.holds_kept("/system") && v.holds_kept("/") && !v.holds_kept("/documents/note"));
+        v.trusted(|v| v.remove("/system/settings")).unwrap();
     }
 
     #[test]

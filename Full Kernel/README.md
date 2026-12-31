@@ -122,7 +122,14 @@ pointer move between all of them, and Settings > Desktop & taskbar chooses the m
 graphics driver, so it can only use monitors the PC's firmware has switched on and reports separately. The desktop now
 starts with no window open: the Terminal is there, clean, when you open it.
 
-Next stages (more of the desktop, then the Vexa browser on Nova) are in [docs/ROADMAP.md](docs/ROADMAP.md).
+**Version 0.2.5: Vexa, your own backgrounds, a real shell — done in QEMU.** **Vexa**, Nova's first browser, shows web pages
+over HTTPS with style sheets, pictures, forms, tabs and bookmarks, on an engine written for Nova. It runs no JavaScript and
+keeps no cookies, so signing in and web apps do not work. Any picture can be the background: drop it on the desktop. The
+shell has variables, pipes, conditions, loops and your own commands. Files, the Recycle Bin, Settings, System and the
+Terminal cannot be deleted; Notes, the Calculator and Vexa can, and come back from Settings. A second
+monitor that the firmware leaves dark stays dark: that needs a graphics driver.
+
+Next stages are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Layout
 
@@ -142,7 +149,10 @@ Next stages (more of the desktop, then the Vexa browser on Nova) are in [docs/RO
 | `crates/nvme` | NVMe commands, queue bookkeeping, IDENTIFY parsing |
 | `crates/usb` | xHCI rings/TRBs/contexts, USB descriptors, HID boot keyboard + mouse reports |
 | `crates/gfx` | Off-screen canvases, rectangles, rounded shapes and shadows, the 5x7 font and the smooth font |
-| `crates/desktop` | Window manager + compositor (windows, focus, drag, resize, maximise, taskbar, launcher, damage), lock screen, apps: Files, System, Calculator, Notes, Settings |
+| `crates/desktop` | Window manager + compositor (windows, focus, drag, resize, maximise, taskbar, launcher, damage), lock screen, apps: Files, System, Calculator, Notes, Settings, Vexa |
+| `crates/web` | Vexa's engine: addresses, HTML parser, CSS, page layout |
+| `crates/sh` | The shell language: variables, pipes, conditions, loops |
+| `crates/image` | PNG, JPEG and BMP decoders, gzip |
 | `crates/auth` | SHA-256, HMAC, PBKDF2 and the stored password record |
 | `crates/net` | The network stack as pure logic: Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, DNS, HTTP, TLS 1.3 |
 | `crates/realtek` | Realtek RTL8168/8111 registers, descriptors, chip ids, PHY access |

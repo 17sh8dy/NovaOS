@@ -52,8 +52,17 @@ pub fn parse_url(url: &str) -> Result<Url, &'static str> {
 }
 
 pub fn build_get(url: &Url) -> Vec<u8> {
+    build_request(url, "Nova", "*/*", "identity")
+}
+
+/// A GET request that says who asks, what kinds of answer it can use, and how they may be packed.
+pub fn build_request(url: &Url, agent: &str, accept: &str, encoding: &str) -> Vec<u8> {
     let port = if url.port == if url.secure { 443 } else { 80 } { String::new() } else { alloc::format!(":{}", url.port) };
-    alloc::format!("GET {} HTTP/1.1\r\nHost: {}{port}\r\nUser-Agent: Nova\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", url.path, url.host).into_bytes()
+    alloc::format!(
+        "GET {} HTTP/1.1\r\nHost: {}{port}\r\nUser-Agent: {agent}\r\nAccept: {accept}\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n\r\n",
+        url.path, url.host
+    )
+    .into_bytes()
 }
 
 #[derive(Debug, PartialEq, Eq)]

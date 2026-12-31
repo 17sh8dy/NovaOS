@@ -573,6 +573,11 @@ fn exchange(id: TcpId, request: &[u8], mut tls: Option<Client<'_>>) -> Result<Re
 
 /// Fetches one `http://` or `https://` address.
 fn fetch(url: &http::Url) -> Result<Response, String> {
+    send(url, &http::build_get(url))
+}
+
+/// Sends a request and waits for the answer.
+pub fn send(url: &http::Url, request: &[u8]) -> Result<Response, String> {
     // Get everything TLS needs before touching the network.
     let secure = match url.secure {
         false => None,
@@ -594,10 +599,9 @@ fn fetch(url: &http::Url) -> Result<Response, String> {
     .flatten()
     .ok_or_else(|| String::from("cannot connect (no address yet?)"))?;
     // The stack gives up on its own if nobody answers.
-    let request = http::build_get(url);
     let result = match secure {
-        None => exchange(id, &request, None),
-        Some((now, secrets, roots)) => exchange(id, &request, Some(Client::new(&url.host, &roots, now, secrets))),
+        None => exchange(id, request, None),
+        Some((now, secrets, roots)) => exchange(id, request, Some(Client::new(&url.host, &roots, now, secrets))),
     };
     with_net(|net, now| {
         let mut frames = Vec::new();

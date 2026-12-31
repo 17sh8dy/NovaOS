@@ -213,7 +213,7 @@ impl Setup {
             }
             Page::Apps => {
                 for (i, r) in self.cards(c, APPS.len(), 2, 72 * u).iter().enumerate() {
-                    widgets.push(Widget::new(*r, Kind::Card(self.s.icons & 1 << i != 0), APPS[i].name, SetupAct::Set(SetAct::Flip(Key::AppIcon(i)))));
+                    widgets.push(Widget::new(*r, Kind::Card(self.s.icons & 1 << i != 0), APPS[i].name, SetupAct::Set(SetAct::Flip(Key::AppIcon(i)))).enabled(APPS[i].removable));
                     bottom = r.bottom();
                 }
             }
@@ -290,7 +290,7 @@ impl Setup {
         } else if self.facts.installed(&s.browser) {
             s.browser.clone()
         } else {
-            alloc::format!("{}, once it runs on this kernel", s.browser)
+            alloc::format!("{}, once it is installed", s.browser)
         };
         let n = s.icons.count_ones();
         let perf = match s.perf {
@@ -302,7 +302,7 @@ impl Setup {
             (Icon::Palette, "Look", alloc::format!("{look}, {}, {} wallpaper", ACCENTS[s.accent.min(ACCENTS.len() - 1)].name, s.paper().name)),
             (Icon::Gauge, "Performance", alloc::format!("{perf}{}", if s.reduce_motion { ", reduced motion" } else { "" })),
             (Icon::Compass, "Browser", browser),
-            (Icon::LayoutGrid, "Desktop", alloc::format!("{n} app icon{}", if n == 1 { "" } else { "s" })),
+            (Icon::LayoutGrid, "Desktop", alloc::format!("{n} app{}", if n == 1 { "" } else { "s" })),
             (Icon::Clock, "Time", alloc::format!("{}, {} clock", offset_text(s.utc_offset_min), if s.clock_24h { "24-hour" } else { "12-hour" })),
             (Icon::Lock, "Password", String::from(if self.facts.password_set { "Set" } else { "Not set: the desktop opens without one" })),
             (
@@ -458,12 +458,8 @@ impl Setup {
                     self.draw_browser(c, x, clip);
                 }
                 let y = l.total_h - self.scroll + 4 * u;
-                let text = if self.facts.browsers.is_empty() {
-                    "Until a browser runs here, the Terminal can fetch a page as text: type https followed by the address."
-                } else {
-                    "An installed browser is opened from the launcher."
-                };
-                self.draw_note(c, Icon::Terminal, Rect::new(area.x, y, area.w, 0), text, clip);
+                let text = "This Vexa is made for Nova. It shows text, pictures, links and searches, but it does not run JavaScript, so sites that are really programs (video, maps, web apps) do not work in it.";
+                self.draw_note(c, Icon::Info, Rect::new(area.x, y, area.w, 0), text, clip);
             }
             Page::Apps => {
                 for (i, x) in l.widgets[..l.scrolled].iter().enumerate() {
@@ -667,11 +663,13 @@ impl Setup {
             }
         }
         let about = if later {
-            "Nothing is chosen; the launcher shows any browser that gets installed."
+            "Nothing is chosen. The browser icon opens Vexa."
+        } else if there && vexa {
+            "Part of Nova, ready to use. Private: no tracking, nothing is sent about you."
         } else if there {
             "Found on this computer and ready to use."
         } else {
-            "Built on Chromium, which this kernel cannot run yet. Your choice is remembered."
+            "Not found on this computer. Your choice is remembered."
         };
         c.label(tx, y + label_height(Face::Strong, u) + 2 * u, Face::Small, u, p.dim, &nova_gfx::label_fit(Face::Small, u, about, r.right() - tx - 50 * u), clip);
         self.draw_check(c, r, x.kind == Kind::Card(true), clip);
@@ -788,11 +786,12 @@ mod tests {
     #[test]
     fn vexa_is_recommended_but_not_claimed() {
         let mut s = setup(1);
+        s.s.browser.clear();
         let labels: Vec<String> = s.layout(W, H).widgets.iter().map(|w| w.label.clone()).collect();
         assert_eq!(&labels[..2], ["Vexa", "Decide later"], "nothing else is made up");
         assert_eq!(click(&mut s, "Vexa"), SetupOut::Changed);
         assert_eq!(s.s.browser, "Vexa");
-        assert!(s.summary().iter().any(|(_, t, v)| *t == "Browser" && v.contains("once it runs")));
+        assert!(s.summary().iter().any(|(_, t, v)| *t == "Browser" && v.contains("once it is installed")));
         s.facts.browsers.push(String::from("Lynx"));
         assert_eq!(click(&mut s, "Lynx"), SetupOut::Changed);
         assert!(s.summary().iter().any(|(_, _, v)| v == "Lynx"));
@@ -805,6 +804,10 @@ mod tests {
         let mut s = setup(2);
         assert_eq!(click(&mut s, "Notes"), SetupOut::Changed);
         assert_eq!(s.s.icons & 1 << 2, 0);
+        let l = s.layout(W, H);
+        for name in ["Files", "Settings", "Recycle Bin"] {
+            assert!(l.widgets.iter().any(|w| w.label == name && !w.enabled), "{name} always stays");
+        }
         s.go(3);
         assert_eq!(click(&mut s, "Light"), SetupOut::Changed);
         assert_eq!(click(&mut s, "Ocean"), SetupOut::Changed);

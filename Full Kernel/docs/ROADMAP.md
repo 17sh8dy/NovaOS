@@ -135,6 +135,16 @@ in steps, each tested in QEMU:
 * Gaps: no text selection/clipboard in Notes; no double-click (to maximise or open); windows can't be
   resized from the left/top edges; the time zone has no daylight saving.
 
+## Vexa on Nova (2026-12-29, version 0.2.5)
+
+* **Engine** (`crates/web`): nothing in it recurses (kernel stacks are 32 KiB), and hostile pages (thousands of nested tags,
+  huge numbers, random bytes) are part of its tests. CSS: selectors, variables, media queries, blocks, tables, a useful part
+  of flexbox and grid. No floats beside text, no positioned layers, no web fonts, no SVG or WebP.
+* **Fetching** (`kernel/src/vexa.rs`): redirects, gzip, up to 10 style sheets and 60 pictures per page, with limits on bytes
+  and pixels. Sites that offer neither TLS 1.3 nor ChaCha20-Poly1305 are refused.
+* **Private by default:** no cookies, no history on disk, no scripts. Only bookmarks are kept (`/system/vexa/bookmarks`).
+* **For 0.3.0 or later:** POST forms, cookies, downloads, AES-GCM, floats, selecting and copying text, JavaScript.
+
 ## Several monitors (2026-12-29, version 0.2.0)
 
 * **NovaBoot** asks the firmware for every graphics output and reports each one that has its own framebuffer (boot protocol
@@ -144,6 +154,7 @@ in steps, each tested in QEMU:
 * **Main monitor:** the icons, taskbar, launcher, notifications, lock card and setup. The others have the wallpaper and any
   windows dragged there; a window is maximised on the monitor it is on. The pointer stops where there is no monitor.
 * `/system/settings`: `main_monitor = 1..4`, `monitors_swapped = on|off`.
+* **Since 0.2.5** NovaBoot can ask the display driver to connect every output, but only when told to at the start (`\NOVA\ALLSCREENS.TXT`, then M): doing it unasked, with a driver restart, left the ASUS black.
 * **Limits:** without a graphics driver Nova shows a picture only where the firmware does. Much firmware lights one monitor,
   or shows the same picture on all of them; then there is one monitor for Nova. No hot-plugging, no resolution changes, one
   scale (the main monitor's) for all, no arrangement above/below. Tried with two emulated graphics cards, not on a real PC.

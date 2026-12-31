@@ -131,8 +131,10 @@ If a BitLocker recovery screen ever appears: type the saved key.
   (Esc puts it off). Build with `-SkipSetup` to leave it out.
 * **Keyboard/mouse:** no USB hub support yet: use the rear USB ports on the
   motherboard (not front panel, monitor or dock), or a PS/2 keyboard.
-* **More than one monitor:** used if the firmware reports them separately; look for `Screen 2:` in NovaBoot's lines. Needs a
-  NovaBoot from version 0.2.0, signed again.
+* **More than one monitor:** used if the firmware reports them separately; look for `Screen 2:` in NovaBoot's lines, and the `screens`
+  command. With an empty file `ALLSCREENS.TXT` in `NOVA` on the stick, NovaBoot asks at the start whether to try all monitors:
+  press M within 6 seconds. If the screen goes black, wait for the restart; the next start is a normal one. Nothing in the
+  firmware's settings is changed. (An earlier build restarted the display driver by itself: the ASUS stayed black and reset.)
 * **32 threads:** supported (limit 64).
 * This PC has an unresolved CPU Machine Check reset problem; a sudden reset
   may be that rather than Nova.

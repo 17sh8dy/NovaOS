@@ -33,4 +33,7 @@ nova-auth = { path = "../crates/auth" }
 nova-net = { path = "../crates/net" }
 nova-crypto = { path = "../crates/crypto" }
 nova-tls = { path = "../crates/tls" }
+nova-sh = { path = "../crates/sh" }
+nova-web = { path = "../crates/web" }
+nova-image = { path = "../crates/image" }
 nova-realtek = { path = "../crates/realtek" }

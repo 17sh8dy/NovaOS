@@ -40,6 +40,11 @@ pub const SYS_CHDIR: u64 = 19;
 pub const SYS_GETCWD: u64 = 20;
 pub const SYS_READLINE: u64 = 21;
 pub const SYS_CTL: u64 = 22;
+pub const SYS_CTL_TEXT: u64 = 23;
+pub const SYS_INTERRUPTED: u64 = 24;
+
+/// The longest command line.
+const MAX_COMMAND: u64 = 16 * 1024;
 
 /// `open` flags.
 const O_WRITE: u64 = 1;
@@ -164,6 +169,8 @@ extern "sysv64" fn nova_syscall_handler(f: &mut ExceptionFrame) {
         SYS_GETCWD => sys_getcwd(a, b),
         SYS_READLINE => sys_readline(a, b, c, d),
         SYS_CTL => sys_ctl(a, b),
+        SYS_CTL_TEXT => sys_ctl_text(a, b, c, d),
+        SYS_INTERRUPTED => crate::ps2::take_interrupt() as i64,
         _ => ENOSYS,
     };
     f.rax = ret as u64;
@@ -410,7 +417,7 @@ fn user_str(proc: &process::Process, ptr: u64, len: u64, max: u64) -> Result<all
 /// (not waited for; the kernel reports how it ends). Returns the pid.
 fn sys_spawn(ptr: u64, len: u64, stdin: u64, stdout: u64, flags: u64) -> i64 {
     let Some(proc) = sched::current_process() else { return EINVAL };
-    let line = match user_str(&proc, ptr, len, 1024) {
+    let line = match user_str(&proc, ptr, len, MAX_COMMAND) {
         Ok(l) => l,
         Err(e) => return e,
     };
@@ -514,11 +521,25 @@ fn sys_readline(prompt_ptr: u64, prompt_len: u64, buf: u64, len: u64) -> i64 {
 /// mem, ps, ...) for the shell; it prints on the console.
 fn sys_ctl(ptr: u64, len: u64) -> i64 {
     let Some(proc) = sched::current_process() else { return EINVAL };
-    match user_str(&proc, ptr, len, 1024) {
-        Ok(line) => {
-            shell::execute(line.trim());
-            0
-        }
+    match user_str(&proc, ptr, len, MAX_COMMAND) {
+        Ok(line) => shell::execute(line.trim()),
+        Err(e) => e,
+    }
+}
+
+/// `ctl_text(command, buffer)`: like `ctl`, but what the command prints goes into the buffer. Returns the
+/// length, with the command's status in the upper half.
+fn sys_ctl_text(ptr: u64, len: u64, buf: u64, buf_len: u64) -> i64 {
+    let Some(proc) = sched::current_process() else { return EINVAL };
+    let line = match user_str(&proc, ptr, len, MAX_COMMAND) {
+        Ok(l) => l,
+        Err(e) => return e,
+    };
+    let (status, text) = shell::execute_quietly(line.trim());
+    let mut bytes = text.into_bytes();
+    bytes.truncate((buf_len as usize).min(process::MAX_COPY));
+    match proc.copy_to_user(buf, &bytes) {
+        Ok(()) => bytes.len() as i64 | status << 32,
         Err(e) => e,
     }
 }

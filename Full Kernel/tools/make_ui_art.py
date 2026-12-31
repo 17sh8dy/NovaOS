@@ -29,7 +29,8 @@ GFX = ROOT / "crates" / "gfx"
 # (pixel size, weight, characters) of each face at UI unit 1; every face is also made at twice the size.
 ASCII = [chr(c) for c in range(0x20, 0x7F)]
 # Only what fontsource's latin subset really has (checked below).
-EXTRA = list("\u00a0\u00b0\u00b7\u00d7\u2013\u2014\u2018\u2019\u201c\u201d\u2022\u2026")
+EXTRA = [chr(c) for c in range(0xA0, 0x100) if c != 0xAD] + list("\u0131\u0152\u0153\u2013\u2014\u2018\u2019\u201a\u201c\u201d\u201e\u2022\u2026\u2039\u203a\u20ac\u2122\u2191\u2193\u2212")
+MONO = "C:/Windows/Fonts/DejaVuSansMono.ttf"  # the same one tools/make_font.py uses
 FACES = [
     ("Small", 14, 450, ASCII + EXTRA),
     ("Body", 16, 450, ASCII + EXTRA),
@@ -37,6 +38,7 @@ FACES = [
     ("Title", 22, 640, ASCII + EXTRA),
     ("Big", 34, 680, ASCII + EXTRA),
     ("Clock", 84, 300, list(" 0123456789:APMups")),
+    ("Mono", 14, None, ASCII + EXTRA),
 ]
 GAMMA = 0.88  # < 1 makes thin strokes a little heavier
 
@@ -46,7 +48,7 @@ ICONS = (
     "minus square copy chevron-left chevron-right chevron-down chevron-up check eye eye-off key-round shield shield-check "
     "user sun moon sun-moon palette image mouse-pointer keyboard hard-drive file-text file folder-open info triangle-alert "
     "sparkles gauge layout-grid accessibility clock arrow-left arrow-right arrow-up power panel-bottom pencil refresh-cw "
-    "circle-check undo-2 app-window monitor zap plus rocket circle-user compass"
+    "circle-check undo-2 app-window monitor zap plus rocket circle-user compass house star"
 ).split()
 
 
@@ -57,8 +59,9 @@ def build_font(preview):
     head_at = len(out)
     out += b"\0" * (12 * len(faces))
     for i, (name, px, weight, chars) in enumerate(faces):
-        font = ImageFont.truetype(str(INTER), px)
-        font.set_variation_by_axes([weight])
+        font = ImageFont.truetype(str(INTER) if weight else MONO, px)
+        if weight:
+            font.set_variation_by_axes([weight])
         ascent, descent = font.getmetrics()
         table = bytearray()
         blob = bytearray()

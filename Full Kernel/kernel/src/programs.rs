@@ -22,6 +22,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     program!("nsh"),
     program!("grep"),
     program!("wc"),
+    program!("box"),
 ];
 
 /// The ELF image of the program called `name`.

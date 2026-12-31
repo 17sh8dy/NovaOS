@@ -7,10 +7,11 @@
 //! The file is plain `key = value` lines, so it can be read with `cat` and fixed by hand;
 //! unknown keys and bad values are ignored (the default is kept).
 
-use crate::catalog::APPS;
+use crate::catalog::{self, APPS};
 use crate::theme::{ACCENTS, Effects, Palette, Perf, WALLPAPERS};
 use crate::ui::{self, KeyIn, Kind, Widget};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use nova_gfx::{Canvas, Face, Icon, Rect, icon_side, label_fit, label_height, label_width, label_wrap};
 
@@ -18,7 +19,7 @@ pub const LOCK_CHOICES: [u32; 6] = [0, 1, 5, 10, 30, 60];
 /// Time zone limits, minutes.
 pub const MIN_OFFSET: i32 = -12 * 60;
 pub const MAX_OFFSET: i32 = 14 * 60;
-/// The browser this project recommends (it cannot run on this kernel yet; see docs/ROADMAP.md).
+/// Nova's browser: made for this kernel, with the name and look of the Vexa for Windows.
 pub const VEXA: &str = "Vexa";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -40,6 +41,8 @@ pub struct Settings {
     pub utc_offset_min: i32,
     /// Index into [`WALLPAPERS`].
     pub wallpaper: usize,
+    /// The path of a picture of the user's own to show instead; empty = the wallpaper.
+    pub picture: String,
     /// True: 13:05. False: 1:05 PM.
     pub clock_24h: bool,
     pub appearance: Appearance,
@@ -57,7 +60,8 @@ pub struct Settings {
     pub large_pointer: bool,
     /// Show notifications as they arrive (they are listed in the panel either way).
     pub notify: bool,
-    /// Which of [`APPS`] have an icon on the desktop (bit = position in the list).
+    /// Which of [`APPS`] are there, on the desktop and in the launcher (bit = position in the list). Those
+    /// that cannot be deleted always are.
     pub icons: u32,
     /// The browser to use, by name; empty = not decided.
     pub browser: String,
@@ -73,6 +77,7 @@ impl Default for Settings {
             lock_minutes: 10,
             utc_offset_min: 0,
             wallpaper: 0,
+            picture: String::new(),
             clock_24h: true,
             appearance: Appearance::Dark,
             accent: 0,
@@ -85,7 +90,7 @@ impl Default for Settings {
             large_pointer: false,
             notify: true,
             icons: (1 << APPS.len()) - 1,
-            browser: String::new(),
+            browser: String::from(VEXA),
             main_monitor: 0,
             monitors_swapped: false,
         }
@@ -136,6 +141,7 @@ impl Settings {
                         s.wallpaper = i;
                     }
                 }
+                "picture" => s.picture = v.chars().filter(|c| !c.is_control()).take(300).collect(),
                 "appearance" => match v.to_ascii_lowercase().as_str() {
                     "dark" => s.appearance = Appearance::Dark,
                     "light" => s.appearance = Appearance::Light,
@@ -160,8 +166,8 @@ impl Settings {
                 "one_click" => s.one_click = flag(s.one_click),
                 "large_pointer" => s.large_pointer = flag(s.large_pointer),
                 "notifications" => s.notify = flag(s.notify),
-                "desktop_icons" => {
-                    s.icons = APPS.iter().enumerate().filter(|(_, a)| v.split(',').any(|n| n.trim().eq_ignore_ascii_case(a.name))).fold(0, |m, (i, _)| m | 1 << i);
+                "apps" => {
+                    s.icons = APPS.iter().enumerate().filter(|(_, a)| v.split(',').any(|n| n.trim().eq_ignore_ascii_case(a.name))).fold(catalog::always(), |m, (i, _)| m | 1 << i);
                 }
                 "main_monitor" => {
                     if let Some(n) = v.parse::<usize>().ok().filter(|n| (1..=MAX_MONITORS).contains(n)) {
@@ -180,13 +186,14 @@ impl Settings {
         let icons: Vec<&str> = APPS.iter().enumerate().filter(|(i, _)| self.icons & 1 << i != 0).map(|(_, a)| a.name).collect();
         alloc::format!(
             "# Nova settings (written by the Settings app; plain text, safe to edit)\n\
-             lock_minutes = {}\nutc_offset_minutes = {}\nclock = {}\nwallpaper = {}\nappearance = {}\naccent = {}\nperformance = {}\n\
+             lock_minutes = {}\nutc_offset_minutes = {}\nclock = {}\nwallpaper = {}\npicture = {}\nappearance = {}\naccent = {}\nperformance = {}\n\
              reduce_motion = {}\ncompact = {}\ntaskbar_center = {}\ntaskbar_labels = {}\none_click = {}\nlarge_pointer = {}\nnotifications = {}\n\
-             desktop_icons = {}\nbrowser = {}\nmain_monitor = {}\nmonitors_swapped = {}\n",
+             apps = {}\nbrowser = {}\nmain_monitor = {}\nmonitors_swapped = {}\n",
             self.lock_minutes,
             self.utc_offset_min,
             if self.clock_24h { "24h" } else { "12h" },
             self.paper().name,
+            self.picture,
             match self.appearance {
                 Appearance::Dark => "dark",
                 Appearance::Light => "light",
@@ -210,6 +217,11 @@ impl Settings {
             self.main_monitor + 1,
             on_off(self.monitors_swapped)
         )
+    }
+
+    /// Is this app (by id) there?
+    pub fn has_app(&self, id: u32) -> bool {
+        APPS.iter().position(|a| a.id == id).is_none_or(|i| self.icons & 1 << i != 0)
     }
 
     pub fn paper(&self) -> &'static crate::theme::Wallpaper {
@@ -245,7 +257,15 @@ impl Settings {
             SetAct::Pick(key, i) => match key {
                 Key::Appearance => self.appearance = [Appearance::Dark, Appearance::Light, Appearance::Auto][i.min(2)],
                 Key::Accent => self.accent = i.min(ACCENTS.len() - 1),
-                Key::Wallpaper => self.wallpaper = i.min(WALLPAPERS.len() - 1),
+                Key::Wallpaper => {
+                    self.wallpaper = i.min(WALLPAPERS.len() - 1);
+                    self.picture.clear();
+                }
+                Key::Pictures => {
+                    if let Some(p) = facts.pictures.get(i) {
+                        self.picture = p.path.clone();
+                    }
+                }
                 Key::Perf => self.perf = [Perf::Balanced, Perf::Performance, Perf::Quality][i.min(2)],
                 Key::Density => self.compact = i == 1,
                 Key::TaskbarPlace => self.taskbar_center = i == 1,
@@ -266,7 +286,7 @@ impl Settings {
                 Key::TaskbarLabels => self.taskbar_labels = !self.taskbar_labels,
                 Key::OneClick => self.one_click = !self.one_click,
                 Key::Notify => self.notify = !self.notify,
-                Key::AppIcon(i) => self.icons ^= 1 << i,
+                Key::AppIcon(i) if APPS.get(i).is_some_and(|a| a.removable) => self.icons ^= 1 << i,
                 _ => {}
             },
             _ => {}
@@ -283,6 +303,8 @@ pub enum Key {
     Appearance,
     Accent,
     Wallpaper,
+    /// The user's own pictures.
+    Pictures,
     Density,
     TaskbarPlace,
     TaskbarLabels,
@@ -290,7 +312,7 @@ pub enum Key {
     MonitorOrder,
     OneClick,
     Notify,
-    /// The desktop icon of entry number n of [`APPS`].
+    /// Is entry number n of [`APPS`] there?
     AppIcon(usize),
     Browser,
     Perf,
@@ -325,8 +347,24 @@ pub enum SetAct {
     ClearSearch,
 }
 
+/// A picture the background can be, with a small version of it once there is one.
+#[derive(Clone)]
+pub struct Picture {
+    pub path: String,
+    pub small: Option<Arc<Canvas>>,
+}
+
+impl Picture {
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or("")
+    }
+}
+
+/// Size of the small versions, at any UI scale.
+pub const SMALL: (usize, usize) = (240, 135);
+
 /// What the kernel knows that the rows show.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct Facts {
     pub password_set: bool,
     pub recovery_set: bool,
@@ -343,6 +381,8 @@ pub struct Facts {
     pub about: Vec<(String, String)>,
     /// The size of each monitor.
     pub monitors: Vec<(i32, i32)>,
+    /// What is in `/pictures`.
+    pub pictures: Vec<Picture>,
 }
 
 impl Facts {
@@ -367,6 +407,8 @@ pub enum Control {
     Stepper(String),
     Swatches(usize),
     Papers(usize),
+    /// Pictures of the user's own: their names, and the one that is on.
+    Pictures(Vec<String>, Option<usize>),
     /// A button: label, removes something, available.
     Button(&'static str, bool, bool),
     /// Only text.
@@ -387,7 +429,12 @@ pub fn row(key: Key, s: &Settings, f: &Facts) -> Row {
     let (title, help, control) = match key {
         Key::Appearance => ("Appearance", "Auto: light by day", Control::Choice(words(&["Dark", "Light", "Auto"]), s.appearance as usize)),
         Key::Accent => ("Accent colour", "Buttons, switches and selections", Control::Swatches(s.accent)),
-        Key::Wallpaper => ("Wallpaper", "Drawn by Nova to fit your screen", Control::Papers(s.wallpaper)),
+        Key::Wallpaper => ("Wallpaper", "Drawn by Nova to fit your screen", Control::Papers(if s.picture.is_empty() { s.wallpaper } else { usize::MAX })),
+        Key::Pictures => {
+            let names: Vec<String> = f.pictures.iter().map(|p| String::from(p.name())).collect();
+            let help = if names.is_empty() { "None yet: put PNG or JPEG files into NOVA\\Pictures on the stick" } else { "From /pictures. You can also drag one from Files onto the desktop" };
+            ("Your pictures", help, Control::Pictures(names, f.pictures.iter().position(|p| p.path == s.picture)))
+        }
         Key::Density => ("Spacing", "How closely desktop icons and lists are packed", Control::Choice(words(&["Comfortable", "Compact"]), s.compact as usize)),
         Key::TaskbarPlace => ("Taskbar position of apps", "Where the launcher and open windows sit", Control::Choice(words(&["Left", "Center"]), s.taskbar_center as usize)),
         Key::TaskbarLabels => ("Window names on the taskbar", "Off shows only icons", Control::Switch(s.taskbar_labels)),
@@ -404,12 +451,15 @@ pub fn row(key: Key, s: &Settings, f: &Facts) -> Row {
         Key::Notify => ("Notifications", "Off keeps them in the panel without popping up", Control::Switch(s.notify)),
         Key::AppIcon(i) => {
             let a = &APPS[i.min(APPS.len() - 1)];
+            if !a.removable {
+                return Row { key, title: String::from(a.name), help: String::from(a.about), control: Control::Value(String::from("Always there")) };
+            }
             (a.name, a.about, Control::Switch(s.icons & 1 << i != 0))
         }
         Key::Browser => {
             let choices = f.browser_choices();
             let on = choices.iter().position(|c| c.eq_ignore_ascii_case(&s.browser)).unwrap_or(0);
-            let help = if f.browsers.is_empty() { "No browser runs here yet. This is remembered" } else { "Opened from the launcher" };
+            let help = if f.installed(&s.browser) || s.browser.is_empty() { "Opened by its icon and the launcher" } else { "It is not installed here. This is remembered" };
             ("Web browser", help, Control::Choice(choices, on))
         }
         Key::Perf => {
@@ -460,7 +510,7 @@ fn control_w(row: &Row, u: i32) -> i32 {
         Control::Switch(_) => 44 * u,
         Control::Stepper(_) => 220 * u,
         Control::Swatches(_) => ACCENTS.len() as i32 * 38 * u,
-        Control::Papers(_) => 0,
+        Control::Papers(_) | Control::Pictures(..) => 0,
         Control::Button(l, ..) => ui::button_w(u, l, false),
         Control::Value(v) => label_width(Face::Body, u, v),
     }
@@ -468,7 +518,7 @@ fn control_w(row: &Row, u: i32) -> i32 {
 
 /// True if the control goes under the title because there is no room beside it.
 fn below(row: &Row, w: i32, u: i32) -> bool {
-    matches!(row.control, Control::Papers(_)) || control_w(row, u) > (w - 2 * PAD * u) * 62 / 100
+    matches!(row.control, Control::Papers(_) | Control::Pictures(..)) || control_w(row, u) > (w - 2 * PAD * u) * 62 / 100
 }
 
 fn papers_per_line(w: i32, u: i32) -> i32 {
@@ -478,11 +528,10 @@ fn papers_per_line(w: i32, u: i32) -> i32 {
 pub fn row_height(row: &Row, w: i32, u: i32) -> i32 {
     let text = label_height(Face::Strong, u) + if row.help.is_empty() { 0 } else { label_height(Face::Small, u) + 2 * u };
     let head = (text + 22 * u).max(56 * u);
-    match row.control {
-        Control::Papers(_) => {
-            let per = papers_per_line(w, u);
-            head + (WALLPAPERS.len().div_ceil(per as usize) as i32) * 76 * u + 6 * u
-        }
+    let grid = |n: usize| if n == 0 { 0 } else { (n.div_ceil(papers_per_line(w, u) as usize) as i32) * 76 * u + 6 * u };
+    match &row.control {
+        Control::Papers(_) => head + grid(WALLPAPERS.len()),
+        Control::Pictures(names, _) => head + grid(names.len()),
         _ if below(row, w, u) => head + 42 * u,
         _ => head,
     }
@@ -520,15 +569,21 @@ pub fn row_widgets(row: &Row, r: Rect, u: i32) -> Vec<Widget<SetAct>> {
         Control::Swatches(on) => (0..ACCENTS.len())
             .map(|i| Widget::new(Rect::new(x + i as i32 * 38 * u, y, 34 * u, h), Kind::Swatch(ACCENTS[i].dark, i == *on), ACCENTS[i].name, SetAct::Pick(key, i)))
             .collect(),
-        Control::Papers(on) => {
+        Control::Papers(_) | Control::Pictures(..) => {
+            let n = if let Control::Pictures(names, _) = &row.control { names.len() } else { WALLPAPERS.len() };
             let per = papers_per_line(r.w, u);
             let gap = 10 * u;
             let w = (r.w - 2 * PAD * u - (per - 1) * gap) / per;
-            let top = r.bottom() - (WALLPAPERS.len().div_ceil(per as usize) as i32) * 76 * u - 6 * u;
-            (0..WALLPAPERS.len())
+            let top = r.bottom() - (n.div_ceil(per as usize) as i32) * 76 * u - 6 * u;
+            (0..n)
                 .map(|i| {
                     let (cx, cy) = (i as i32 % per, i as i32 / per);
-                    Widget::new(Rect::new(r.x + PAD * u + cx * (w + gap), top + cy * 76 * u, w, 66 * u), Kind::Paper(i, i == *on), WALLPAPERS[i].name, SetAct::Pick(key, i))
+                    let (kind, label) = match &row.control {
+                        Control::Pictures(names, on) => (Kind::Picture(*on == Some(i)), names[i].as_str()),
+                        Control::Papers(on) => (Kind::Paper(i, i == *on), WALLPAPERS[i].name),
+                        _ => (Kind::Button, ""),
+                    };
+                    Widget::new(Rect::new(r.x + PAD * u + cx * (w + gap), top + cy * 76 * u, w, 66 * u), kind, label, SetAct::Pick(key, i))
                 })
                 .collect()
         }
@@ -602,7 +657,7 @@ pub const CATS: [(Cat, &str, Icon); 9] = [
 impl Cat {
     fn keys(self, f: &Facts) -> Vec<Key> {
         let v: &[Key] = match self {
-            Cat::Personal => &[Key::Appearance, Key::Accent, Key::Wallpaper],
+            Cat::Personal => &[Key::Appearance, Key::Accent, Key::Wallpaper, Key::Pictures],
             Cat::Desktop if f.monitors.len() > 1 => &[Key::OneClick, Key::MainMonitor, Key::MonitorOrder, Key::TaskbarPlace, Key::TaskbarLabels, Key::Density, Key::Notify],
             Cat::Desktop => &[Key::OneClick, Key::TaskbarPlace, Key::TaskbarLabels, Key::Density, Key::Notify],
             Cat::Apps => {
@@ -896,7 +951,20 @@ impl SettingsView {
         }
         for (i, x) in page.widgets.iter().enumerate() {
             let lit = if self.hover == Some(i) { 255 } else { 0 };
-            ui::draw(c, x, p, u, lit, self.focus == Some(i), if i < page.fixed { side } else { body });
+            let clip = if i < page.fixed { side } else { body };
+            if let SetAct::Pick(Key::Pictures, n) = x.act
+                && x.rect.intersects(&clip)
+            {
+                let inner = x.rect.inset(3 * u);
+                match self.facts.pictures.get(n).and_then(|p| p.small.as_ref()) {
+                    Some(small) => c.blit_scaled(small, inner, 6 * u, 255, true, clip),
+                    None => {
+                        c.fill_round(inner, 6 * u, p.field, clip);
+                        c.label_center(inner, Face::Small, u, p.dim, &label_fit(Face::Small, u, &x.label, inner.w - 8 * u), clip);
+                    }
+                }
+            }
+            ui::draw(c, x, p, u, lit, self.focus == Some(i), clip);
         }
         if page.total_h > h {
             let bar = (h as i64 * h as i64 / page.total_h as i64) as i32;
@@ -930,6 +998,7 @@ mod tests {
             lock_minutes: 5,
             utc_offset_min: 330,
             wallpaper: 2,
+            picture: String::from("/pictures/my cat.png"),
             clock_24h: false,
             appearance: Appearance::Auto,
             accent: 3,
@@ -941,13 +1010,13 @@ mod tests {
             one_click: true,
             large_pointer: true,
             notify: false,
-            icons: 0b101,
-            browser: String::from("Vexa"),
+            icons: catalog::always() | 1 << 2,
+            browser: String::from("Lynx"),
             main_monitor: 1,
             monitors_swapped: true,
         };
         let text = s.to_text();
-        assert!(text.contains("wallpaper = Forest") && text.contains("clock = 12h") && text.contains("desktop_icons = Terminal, Notes"));
+        assert!(text.contains("wallpaper = Forest") && text.contains("clock = 12h") && text.contains("apps = Terminal, Files, Notes, Settings, System, Recycle Bin"));
         assert_eq!(Settings::parse(&text), s);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
@@ -956,6 +1025,8 @@ mod tests {
         assert_eq!(Settings::parse("utc_offset_minutes = -210").utc_offset_min, -210);
         // The file written by earlier versions.
         let old = "lock_minutes = 30\nutc_offset_minutes = 60\nclock = 12h\nwallpaper = Ember\n";
+        // (Its list of icons no longer says which apps are there.)
+        assert_eq!(Settings::parse("desktop_icons = Terminal\napps = Notes").icons, catalog::always() | 1 << 2, "what is needed is always there");
         assert_eq!(Settings::parse(old), Settings { lock_minutes: 30, utc_offset_min: 60, clock_24h: false, wallpaper: 3, ..Settings::default() });
         assert_eq!((offset_text(330).as_str(), offset_text(-210).as_str(), offset_text(0).as_str()), ("UTC+05:30", "UTC-03:30", "UTC+00:00"));
     }
@@ -981,7 +1052,12 @@ mod tests {
         assert!(s.apply(SetAct::Flip(Key::Motion), &f) && !s.effects().motion);
         assert!(!s.one_click, "two clicks unless asked for");
         assert!(s.apply(SetAct::Flip(Key::OneClick), &f) && s.one_click);
-        assert!(s.apply(SetAct::Flip(Key::AppIcon(1)), &f) && s.icons & 2 == 0);
+        assert!(s.apply(SetAct::Flip(Key::AppIcon(2)), &f) && !s.has_app(catalog::NOTES));
+        for id in [catalog::FILES, catalog::BIN, catalog::SETTINGS, catalog::TERMINAL, catalog::SYSTEM] {
+            let i = APPS.iter().position(|a| a.id == id).unwrap();
+            assert!(!s.apply(SetAct::Flip(Key::AppIcon(i)), &f) && s.has_app(id), "{} cannot be deleted", APPS[i].name);
+            assert!(matches!(row(Key::AppIcon(i), &s, &f).control, Control::Value(_)));
+        }
         // Every row can be shown, and what it shows follows the settings.
         for (cat, ..) in CATS {
             for k in cat.keys(&f) {
@@ -989,6 +1065,23 @@ mod tests {
             }
         }
         assert_eq!(row(Key::Wallpaper, &s, &f).control, Control::Papers(1));
+    }
+
+    #[test]
+    fn own_pictures_take_the_place_of_the_wallpaper() {
+        let pic = |n: &str| Picture { path: String::from(n), small: Some(Arc::new(Canvas::new(8, 4, 0xABCDEF))) };
+        let mut v = SettingsView::new(Settings::default(), 1);
+        assert!(row(Key::Pictures, &v.s, &v.facts).help.contains("stick"), "an empty list says how to fill it");
+        v.facts.pictures = alloc::vec![pic("/pictures/a.png"), pic("/pictures/b.jpg")];
+        v.wheel(100, W, H);
+        assert_eq!(click_label(&mut v, "b.jpg"), SettingsOut::Changed);
+        assert_eq!(v.s.picture, "/pictures/b.jpg");
+        assert_eq!(row(Key::Pictures, &v.s, &v.facts).control, Control::Pictures(alloc::vec![String::from("a.png"), String::from("b.jpg")], Some(1)));
+        let mut c = Canvas::new(W as usize, H as usize, 0);
+        v.render(&mut c);
+        assert!(c.pixels().contains(&0xABCDEF), "its small version is drawn");
+        assert_eq!(click_label(&mut v, "Ocean"), SettingsOut::Changed);
+        assert!(v.s.picture.is_empty() && v.s.wallpaper == 1);
     }
 
     #[test]
@@ -1012,7 +1105,7 @@ mod tests {
         let none = Facts::default();
         assert_eq!(none.browser_choices(), ["Decide later", "Vexa"]);
         assert!(!none.installed(VEXA), "recommended is not installed");
-        assert!(row(Key::Browser, &Settings::default(), &none).help.contains("No browser runs"));
+        assert!(row(Key::Browser, &Settings::default(), &none).help.contains("not installed"));
         let some = Facts { browsers: alloc::vec![String::from("Lynx"), String::from("vexa")], ..Facts::default() };
         assert_eq!(some.browser_choices(), ["Decide later", "Vexa", "Lynx"]);
         assert!(some.installed("Vexa"));

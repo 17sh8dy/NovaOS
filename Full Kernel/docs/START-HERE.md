@@ -8,6 +8,29 @@ detail; this page is the orientation + current state.
 Machine-specific details (the signing machine's address, drive letters, which PC) are NOT in git (public
 repo). They are in `LOCAL-NOTES.md` next to this folder's `README.md` (git-ignored). Read it too.
 
+## 2026-12-29 (night): version 0.2.5 (tested in QEMU; the first stick did not start on the ASUS)
+
+* **Monitors: the ASUS's second one (LG) is still dark.** The first 0.2.5 stick asked the firmware's display driver by itself to
+  connect every output, and with `\NOVA\ALLSCREENS.TXT` also stopped and restarted it. **On the ASUS (Radeon) both monitors stayed
+  black and the PC restarted** before Nova came up (2026-12-29). Most likely the restart of the driver; not proven. That restart
+  is gone, and NovaBoot now changes nothing by itself. With `ALLSCREENS.TXT` on the stick it asks for 6 seconds, and only the M
+  key tries to connect every output; if that hangs or loses the picture the PC restarts, and the next start is a normal one.
+  The `screens` command and the System window show what the firmware said: **ask the user for a photo of it** before trying more.
+  Without a graphics driver of our own nothing else can light it, and it cannot happen after login.
+  Boot protocol v3, so NovaBoot must be signed again.
+* **Protected:** Files, Recycle Bin, Settings, System and Terminal cannot be deleted, and neither can Nova's own folders, by
+  Files, the shell or programs. Notes, Calculator and Vexa can; Settings > Apps brings them back.
+* **Vexa** is the first browser: `crates/web` (HTML, CSS, layout; host-tested), `crates/desktop/src/vexa.rs` (window),
+  `kernel/src/vexa.rs` (fetching). Tabs, bookmarks, search (DuckDuckGo's page without scripts), forms, PNG/JPEG/BMP pictures.
+  **No JavaScript, cookies, history, POST or password fields**, so no signing in and no web apps. TLS limits: see 2026-12-10.
+* **Backgrounds:** drop a picture from Files on the desktop, or Settings > Personalize, or `background FILE`. Pictures get
+  onto Nova through `\NOVA\Pictures` on the stick.
+* **Shell:** variables, pipes, redirection, conditions, loops, aliases and your own commands (scripts in `/commands`, or
+  `\NOVA\Commands` on the stick). `help` lists everything; `/docs` explains it.
+* **Network:** finished TCP connections were never freed, so after eight nothing could connect until a restart. Fixed.
+* **Tests:** new `tools/shell_test.py`, `tools/vexa_test.py` (`--internet` adds real sites) and
+  `tools/ask_screens_test.py` (needs `build.ps1 -ScreenTest unlit|hang|gone`).
+
 ## 2026-12-29: version 0.2.0 (confirmed on the ASUS, except the second monitor)
 
 * **Several monitors** (up to 4; `docs/ROADMAP.md`, "Several monitors"). Icons, taskbar, launcher, lock card and setup are on
@@ -54,8 +77,7 @@ All emulator tests pass. The user tried the `-NoDisks -Safe 30` stick on the ASU
 * **Performance modes** (Settings > Performance): Balanced (default), Performance (no animations, shadows or blur),
   Quality (wider shadows, more frames). Measure with `cargo run --release -p nova-desktop --example bench -- performance`;
   draw every screen to files with `--example shots -- DIR`.
-* **Browsers:** none exists for Nova yet and nothing pretends otherwise. A browser is found when a file
-  `/system/browsers/NAME` holds the path of a program that exists.
+* **Other browsers** than Vexa (0.2.5): found when a file `/system/browsers/NAME` holds the path of a program that exists.
 * **Tests:** `python tools/first_run_test.py` (five boots of one disk, about 80 s). The other emulator tests put setup
   off with Esc first. Set `NOVA_BUILD` to a folder with its own copy of `esp` to run several at the same time.
 
@@ -257,6 +279,6 @@ All emulator tests pass. The user tried the `-NoDisks -Safe 30` stick on the ASU
 
 ## Next ideas
 
-Fix the remaining USB ports (second controller, port 2 and 8); then Vexa on Nova (roadmap); Notes selection + clipboard;
+Fix the remaining USB ports (second controller, port 2 and 8); Vexa: JavaScript, cookies, more ciphers (roadmap); Notes selection + clipboard;
 USB hubs; USB storage; MSI; window resize; signals/redirection; FADT-based reset
 (the safety net uses port 0xCF9, then the keyboard controller, then a triple fault; only QEMU-tested).

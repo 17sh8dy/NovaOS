@@ -96,7 +96,7 @@ pub struct SystemTable {
     pub firmware_vendor: *const u16,
     pub firmware_revision: u32,
     pub console_in_handle: Handle,
-    pub con_in: *mut c_void,
+    pub con_in: *mut SimpleTextInput,
     pub console_out_handle: Handle,
     pub con_out: *mut SimpleTextOutput,
     pub standard_error_handle: Handle,
@@ -111,6 +111,21 @@ pub struct SystemTable {
 pub struct ConfigurationTable {
     pub vendor_guid: Guid,
     pub vendor_table: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct InputKey {
+    pub scan_code: u16,
+    pub unicode_char: u16,
+}
+
+#[repr(C)]
+pub struct SimpleTextInput {
+    pub reset: unsafe extern "efiapi" fn(*mut SimpleTextInput, bool) -> Status,
+    /// An error status if no key is waiting.
+    pub read_key_stroke: unsafe extern "efiapi" fn(*mut SimpleTextInput, *mut InputKey) -> Status,
+    pub wait_for_key: Event,
 }
 
 #[repr(C)]
@@ -131,6 +146,8 @@ pub const ALLOCATE_ANY_PAGES: u32 = 0;
 /// `locate_handle_buffer`: every handle that has the given protocol.
 pub const BY_PROTOCOL: u32 = 2;
 pub const LOADER_DATA: u32 = 2;
+/// Memory the kernel keeps (it only takes over `LOADER_DATA`): for files handed to it.
+pub const KEPT_DATA: u32 = 9;
 
 #[repr(C)]
 pub struct BootServices {
@@ -166,8 +183,10 @@ pub struct BootServices {
     pub get_next_monotonic_count: usize,
     pub stall: unsafe extern "efiapi" fn(usize) -> Status,
     pub set_watchdog_timer: unsafe extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
-    pub connect_controller: usize,
-    pub disconnect_controller: usize,
+    /// (controller, driver handles or null, remaining path or null, recursive)
+    pub connect_controller: unsafe extern "efiapi" fn(Handle, *mut Handle, *mut c_void, bool) -> Status,
+    /// (controller, driver or null, child or null)
+    pub disconnect_controller: unsafe extern "efiapi" fn(Handle, Handle, Handle) -> Status,
     pub open_protocol: usize,
     pub close_protocol: usize,
     pub open_protocol_information: usize,
@@ -233,11 +252,49 @@ pub struct File {
 
 #[repr(C)]
 pub struct GraphicsOutput {
-    pub query_mode: usize,
-    pub set_mode: usize,
+    pub query_mode: unsafe extern "efiapi" fn(*mut GraphicsOutput, u32, *mut usize, *mut *mut GraphicsModeInfo) -> Status,
+    pub set_mode: unsafe extern "efiapi" fn(*mut GraphicsOutput, u32) -> Status,
     pub blt: usize,
     pub mode: *mut GraphicsOutputMode,
 }
+
+pub const DEVICE_PATH_GUID: Guid =
+    Guid { a: 0x0957_6E91, b: 0x6D3F, c: 0x11D2, d: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B] };
+pub const PCI_IO_GUID: Guid =
+    Guid { a: 0x4CF5_B200, b: 0x68B8, c: 0x4CA5, d: [0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A] };
+/// What a connected monitor says about itself, whether or not it is in use.
+pub const EDID_DISCOVERED_GUID: Guid =
+    Guid { a: 0x1C0C_34F6, b: 0xD380, c: 0x41FA, d: [0xA0, 0x49, 0x8A, 0xD0, 0x6C, 0x1A, 0x66, 0xAA] };
+
+/// The start of EFI_PCI_IO_PROTOCOL, up to `Pci.Read` (NovaBoot only reads configuration space).
+#[repr(C)]
+pub struct PciIo {
+    pub poll_mem: usize,
+    pub poll_io: usize,
+    pub mem: [usize; 2],
+    pub io: [usize; 2],
+    /// (this, width, offset, count, buffer); width 2 = 32 bits.
+    pub config_read: unsafe extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut c_void) -> Status,
+}
+
+#[repr(C)]
+pub struct Edid {
+    pub size: u32,
+    pub data: *const u8,
+}
+
+/// What reading a directory returns, followed by the name (UTF-16, zero-terminated).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileInfo {
+    pub size: u64,
+    pub file_size: u64,
+    pub physical_size: u64,
+    pub times: [[u8; 16]; 3],
+    pub attribute: u64,
+}
+
+pub const FILE_DIRECTORY: u64 = 0x10;
 
 #[repr(C)]
 pub struct GraphicsOutputMode {

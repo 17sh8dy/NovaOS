@@ -23,6 +23,7 @@ use nova_desktop::calc::Calculator;
 use nova_desktop::notes::Notes;
 use nova_desktop::catalog::APPS;
 use nova_desktop::settings::{Settings, SettingsView};
+use nova_desktop::vexa::Vexa;
 use nova_desktop::{Desktop, Event, PANEL};
 use nova_gfx::{Canvas, Color, Rect, cell_size, rgb};
 use nova_ps2::{Change, MouseEvent, Pointer};
@@ -55,6 +56,7 @@ pub struct Gui {
     pub calc: Calculator,
     pub notes: Notes,
     pub settings: SettingsView,
+    pub vexa: Vexa,
     pub boot_lines: Vec<(String, String)>,
 }
 
@@ -145,6 +147,15 @@ impl Gui {
         self.desk.damage_content(SETTINGS, all);
     }
 
+    pub fn render_vexa(&mut self) {
+        let title = self.vexa.title();
+        self.desk.set_title(BROWSER, &title);
+        let Some(c) = self.desk.content_mut(BROWSER) else { return };
+        self.vexa.render(c);
+        let all = c.bounds();
+        self.desk.damage_content(BROWSER, all);
+    }
+
     /// Draws everything with these settings (`hour` decides for the automatic theme).
     /// Returns true if the colours changed; the System window must then be redrawn by the caller.
     pub fn apply_look(&mut self, s: &Settings, hour: u8) -> bool {
@@ -164,10 +175,12 @@ impl Gui {
         self.calc.p = p;
         self.notes.p = p;
         self.settings.p = p;
+        self.vexa.p = p;
         self.render_files();
         self.render_calc();
         self.render_notes();
         self.render_settings();
+        self.render_vexa();
         self.desk.with_setup(|v| {
             v.p = p;
             v.s = s.clone();
@@ -175,15 +188,12 @@ impl Gui {
         true
     }
 
-    /// The desktop icons the settings ask for, and the launcher entries. A browser is in both as soon as one
-    /// is installed.
+    /// The desktop icons and launcher entries: every app that has not been deleted. `browser` is the name of the
+    /// browser that opens, if it is not Vexa.
     pub fn set_apps(&mut self, s: &Settings, browser: Option<&str>) {
-        let mut icons: Vec<(u32, String)> = APPS.iter().enumerate().filter(|(i, _)| s.icons & 1 << i != 0).map(|(_, a)| (a.id, String::from(a.name))).collect();
-        let mut menu: Vec<(String, u32)> = APPS.iter().map(|a| (String::from(a.name), a.id)).collect();
-        if let Some(b) = browser {
-            icons.push((BROWSER, String::from(b)));
-            menu.push((String::from(b), BROWSER));
-        }
+        let name = |a: &nova_desktop::catalog::App| String::from(browser.filter(|_| a.id == BROWSER).unwrap_or(a.name));
+        let icons: Vec<(u32, String)> = APPS.iter().filter(|a| s.has_app(a.id)).map(|a| (a.id, name(a))).collect();
+        let mut menu: Vec<(String, u32)> = icons.iter().map(|(id, n)| (n.clone(), *id)).collect();
         menu.push((String::from("Lock"), LOCK));
         menu.push((String::from("Restart"), RESTART));
         if self.desk.icons().iter().map(|i| (i.id, i.label.clone())).ne(icons.iter().cloned()) {
@@ -258,7 +268,10 @@ pub fn init(screens: Vec<Screen>, info: &BootInfo, free_mib: u64, _cpus: usize) 
     desk.add_window(CALC, "Calculator", (cw0, ch0), (w as i32 - cw0 as i32 - 60 * u, 40 * u), PANEL);
     let (sw2, sh2) = ((900 * u).min(w as i32 - 40 * u) as usize, (work.h * 80 / 100).clamp(380, 640 * u) as usize);
     desk.add_window(SETTINGS, "Settings", (sw2, sh2), (w as i32 / 2 - sw2 as i32 / 2, 30 * u), PANEL);
-    for id in [NOTES, CALC, SETTINGS] {
+    // Vexa: most of the screen, pages are wide.
+    let (vw, vh) = ((w as i32 * 74 / 100).clamp(480.min(w as i32 - 20), 1500 * u) as usize, (work.h * 86 / 100).max(320) as usize);
+    desk.add_window(BROWSER, "Vexa", (vw, vh), (w as i32 - vw as i32 - 30 * u, 24 * u), PANEL);
+    for id in [NOTES, CALC, SETTINGS, BROWSER] {
         desk.close(id);
     }
 
@@ -271,7 +284,7 @@ pub fn init(screens: Vec<Screen>, info: &BootInfo, free_mib: u64, _cpus: usize) 
     // Right of the desktop icons.
     let (tx, ty) = (130 * u, 28 * u);
     desk.add_window(TERMINAL, "Terminal", (cols * cw as usize + 2 * pad as usize, rows * ch as usize + 2 * pad as usize), (tx, ty), PANEL);
-    for id in [TERMINAL, FILES, SYSTEM, NOTES, CALC, SETTINGS] {
+    for id in [TERMINAL, FILES, SYSTEM, NOTES, CALC, SETTINGS, BROWSER] {
         desk.set_resizable(id, true);
     }
     // Its shell runs in the background; the window opens when it is asked for.
@@ -285,6 +298,10 @@ pub fn init(screens: Vec<Screen>, info: &BootInfo, free_mib: u64, _cpus: usize) 
     crate::kprintln!("desktop: {w}x{h}, terminal content at ({}, {}) {}x{} ({cols}x{rows} cells)", term.x, term.y, term.w, term.h);
     if sizes.len() > 1 {
         log_monitors(&desk);
+    }
+    let mut vexa = Vexa::new(u);
+    if let Some(r) = desk.content_rect(BROWSER) {
+        vexa.resize(r.w, r.h);
     }
     let mut pointer = Pointer::centered(desk.width() as usize, desk.height() as usize);
     (pointer.x, pointer.y) = desk.monitor_center();
@@ -300,6 +317,7 @@ pub fn init(screens: Vec<Screen>, info: &BootInfo, free_mib: u64, _cpus: usize) 
         calc: Calculator::new(scale, u),
         notes: Notes::new(scale, u),
         settings: SettingsView::new(Settings::default(), u),
+        vexa,
         boot_lines,
         desk,
         screens,
@@ -385,6 +403,14 @@ pub fn mouse(ev: MouseEvent) -> Option<(Change, i32, i32, Vec<Event>)> {
             let (w, h) = g.content_size(SETTINGS);
             if g.settings.hover(over, w, h) {
                 g.render_settings();
+            }
+            let over = match g.desk.hit(x, y) {
+                nova_desktop::Hit::Content(BROWSER, cx, cy) => Some((cx, cy)),
+                _ => None,
+            };
+            let (w, h) = g.content_size(BROWSER);
+            if g.vexa.hover(over, w, h) {
+                g.render_vexa();
             }
         }
         if change.pressed.left() {

@@ -33,7 +33,7 @@ use nova_x86::gdt::{USER_CS, USER_DS};
 /// One past the highest user address (the top of the canonical lower half).
 const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
 const STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-const STACK_PAGES: u64 = 16;
+const STACK_PAGES: u64 = 64;
 const HEAP_START: u64 = 0x1000_0000;
 const HEAP_MAX: u64 = 64 << 20;
 /// The biggest single write/read a system call will copy.

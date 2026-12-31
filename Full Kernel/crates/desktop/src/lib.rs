@@ -34,6 +34,7 @@ pub mod settings;
 pub mod setup;
 pub mod theme;
 pub mod ui;
+pub mod vexa;
 
 use lock::{Lock, LockKey, Mode, Outcome};
 use motion::{Motion, SCREEN_MS};
@@ -121,6 +122,14 @@ struct Marquee {
     moved: bool,
 }
 
+/// Something picked up in a window, on its way to where it is dropped.
+struct Carry {
+    label: String,
+    from: (i32, i32),
+    /// Moved far enough to be a drag.
+    moved: bool,
+}
+
 /// What is under a point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -179,6 +188,8 @@ pub enum Event {
     Selected(Vec<u32>),
     /// A right-click inside a window's content: its app may answer with [`Desktop::open_popup`].
     Context(u32, i32, i32),
+    /// What [`Desktop::carry`] picked up was dropped on this.
+    Dropped(Hit),
     /// Something the kernel has to do (open an app, change a setting, ...).
     Command(Cmd),
     /// The panel above the tray opened or closed.
@@ -245,6 +256,12 @@ pub struct Desktop {
     subtitle: String,
     icons: Vec<DeskIcon>,
     marquee: Option<Marquee>,
+    /// The last press was on a desktop icon: the Delete key means it.
+    icons_active: bool,
+    /// A file being dragged out of a window.
+    carry: Option<Carry>,
+    /// The user's own background, instead of the drawn wallpaper.
+    picture: Option<Canvas>,
     /// Milliseconds, set by the kernel before presses (double-click timing).
     now_ms: u64,
     /// The last click: when, where, and on what.
@@ -302,6 +319,9 @@ impl Desktop {
             subtitle: String::from(subtitle),
             icons: Vec::new(),
             marquee: None,
+            icons_active: false,
+            carry: None,
+            picture: None,
             now_ms: 0,
             last_click: None,
             motion: Motion::default(),
@@ -346,6 +366,21 @@ impl Desktop {
         self.cross(self.screen(), SCREEN_MS);
         self.damage_all();
         true
+    }
+
+    /// Shows this picture behind everything (`None`: the wallpaper of the settings again).
+    pub fn set_picture(&mut self, p: Option<Canvas>) {
+        if p.is_none() && self.picture.is_none() {
+            return;
+        }
+        self.picture = p;
+        self.cross(self.screen(), SCREEN_MS);
+        self.paint_wallpaper();
+        self.damage_all();
+    }
+
+    pub fn has_picture(&self) -> bool {
+        self.picture.is_some()
     }
 
     pub fn look(&self) -> &Settings {
@@ -428,6 +463,7 @@ impl Desktop {
         self.close_popup();
         self.hide_toast();
         self.drag = None;
+        self.carry = None;
         self.resizing = None;
         self.marquee = None;
         self.settle();
@@ -684,6 +720,33 @@ impl Desktop {
             self.select_icons(|_, r| r.intersects(&band));
         }
     }
+
+    /// The icons the Delete key is about: the selected ones, if an icon was the last thing pressed.
+    pub fn icons_to_delete(&self) -> Vec<u32> {
+        if self.icons_active { self.selected_icons() } else { Vec::new() }
+    }
+
+    // ---- Carrying a file ----
+
+    /// The press that was just reported picked up a file: until the button comes up it follows the pointer.
+    pub fn carry(&mut self, label: &str) {
+        self.carry = Some(Carry { label: String::from(label), from: self.pointer, moved: false });
+    }
+
+    /// The tag beside the pointer that shows what is carried.
+    pub(crate) fn carry_rect(&self) -> Option<Rect> {
+        let c = self.carry.as_ref().filter(|c| c.moved)?;
+        let u = self.m.u;
+        let w = (label_width(Face::Small, u, &c.label) + 40 * u).min(240 * u);
+        Some(Rect::new(self.pointer.0 + 12 * u, self.pointer.1 + 14 * u, w, 28 * u))
+    }
+
+    fn damage_carry(&mut self) {
+        if let Some(r) = self.carry_rect() {
+            self.add_damage(r.inset(-2 * self.m.u));
+        }
+    }
+
     // ---- Windows ----
 
     fn find(&self, id: u32) -> Option<&Window> {
@@ -1009,7 +1072,13 @@ impl Desktop {
             return;
         }
         self.add_damage(self.pointer_rect());
+        self.damage_carry();
         self.pointer = (x, y);
+        if let Some(c) = &mut self.carry {
+            let far = 2 * DOUBLE_CLICK_PX * self.m.u;
+            c.moved |= (x - c.from.0).abs() > far || (y - c.from.1).abs() > far;
+        }
+        self.damage_carry();
         self.add_damage(self.pointer_rect());
         if self.lock.is_some() || self.setup.is_some() {
             self.hover_card(x, y);
@@ -1083,6 +1152,7 @@ impl Desktop {
             return self.press_card(x, y);
         }
         let hit = self.hit(x, y);
+        self.icons_active = matches!(hit, Hit::Icon(_));
         // A press anywhere else closes a right-click menu, and does nothing more.
         if self.popup.is_some() && !matches!(hit, Hit::PopupItem(_) | Hit::Popup) {
             self.close_popup();
@@ -1222,8 +1292,15 @@ impl Desktop {
 
     /// The left button came up.
     pub fn release(&mut self) -> Vec<Event> {
+        if self.carry.is_some() {
+            self.damage_carry();
+            let moved = self.carry.take().is_some_and(|c| c.moved);
+            let (x, y) = self.pointer;
+            return if moved { alloc::vec![Event::Dropped(self.hit(x, y))] } else { Vec::new() };
+        }
         if let Some(m) = self.marquee.take() {
             self.add_damage(Self::band(m.anchor, m.now));
+            self.icons_active = m.moved;
             // Only a real drag reports what it selected (a plain click on the wallpaper already did).
             return if m.moved { alloc::vec![Event::Selected(self.selected_icons())] } else { Vec::new() };
         }
@@ -1273,6 +1350,7 @@ impl Desktop {
         self.close_popup();
         self.hide_toast();
         self.drag = None;
+        self.carry = None;
         self.resizing = None;
         self.marquee = None;
         self.set_hover(Hit::Desktop);
@@ -1366,6 +1444,7 @@ impl Desktop {
         self.close_popup();
         self.hide_toast();
         self.drag = None;
+        self.carry = None;
         self.resizing = None;
         self.marquee = None;
         self.set_hover(Hit::Desktop);

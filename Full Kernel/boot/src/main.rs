@@ -19,6 +19,7 @@
 #![no_main]
 
 mod console;
+mod displays;
 mod sbat;
 mod uefi;
 
@@ -27,13 +28,20 @@ use core::ffi::c_void;
 use core::fmt;
 use core::mem::size_of;
 use core::ptr;
-use nova_bootinfo::{self as bootinfo, BootInfo, Framebuffer, MORE_SCREENS, MemoryKind, MemoryRegion, layout};
+use nova_bootinfo::{self as bootinfo, BootFile, BootInfo, Framebuffer, MAX_BOOT_FILE, MAX_BOOT_FILES, MORE_SCREENS, MemoryKind, MemoryRegion, layout};
 use nova_elf::{Elf, ElfError, PF_W, PF_X};
 use nova_paging::{self as paging, MapError, Mapper, NO_EXECUTE, Table, WRITABLE};
 use uefi::*;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KERNEL_PATH: &str = "\\NOVA\\KERNEL.ELF";
+/// What a user can drop on the stick for Nova: pictures for the background, and commands for its shell.
+const PICTURES: &str = "\\NOVA\\Pictures";
+const COMMANDS: &str = "\\NOVA\\Commands";
+/// If this file exists, NovaBoot offers to ask the firmware for every monitor (never by itself).
+const ALL_SCREENS: &str = "\\NOVA\\ALLSCREENS.TXT";
+/// The most memory all handed-over files may take together.
+const MAX_FILES_BYTES: u64 = 96 << 20;
 const PAGE: u64 = 4096;
 const LARGE_PAGE: u64 = 2 << 20;
 /// Refuse kernels bigger than this (file or memory image).
@@ -120,8 +128,8 @@ impl Firmware {
         Ok(out.cast())
     }
 
-    /// Reads the whole kernel file into fresh pages. Returns (address, size).
-    fn read_kernel(&self) -> Result<(u64, u64), BootError> {
+    /// The root folder of the volume NovaBoot was started from. The caller closes it.
+    fn boot_volume(&self) -> Result<*mut File, BootError> {
         let image: *mut LoadedImage = self.handle_protocol(self.image, &LOADED_IMAGE_GUID, "finding NovaBoot's own image")?;
         // SAFETY: the firmware returned a valid LoadedImage.
         let device = unsafe { (*image).device_handle };
@@ -130,19 +138,142 @@ impl Firmware {
         let mut root: *mut File = ptr::null_mut();
         // SAFETY: valid protocol pointer and out-pointer.
         check(unsafe { ((*fs).open_volume)(fs, &mut root) }, "opening the boot volume root")?;
+        Ok(root)
+    }
 
+    /// Opens `path` for reading. The caller closes it.
+    fn open_file(&self, dir: *mut File, path: &str) -> Result<*mut File, Status> {
         let mut name = [0u16; 64];
-        for (slot, c) in name.iter_mut().zip(KERNEL_PATH.encode_utf16()) {
+        for (slot, c) in name[..63].iter_mut().zip(path.encode_utf16()) {
             *slot = c;
         }
+        self.open_wide(dir, &name)
+    }
 
+    /// The same with a UEFI name; `name` must hold a zero.
+    fn open_wide(&self, dir: *mut File, name: &[u16]) -> Result<*mut File, Status> {
+        if !name.contains(&0) {
+            return Err(INVALID_PARAMETER);
+        }
         let mut file: *mut File = ptr::null_mut();
         // SAFETY: valid directory handle, NUL-terminated name, out-pointer.
-        let status = unsafe { ((*root).open)(root, &mut file, name.as_ptr(), FILE_MODE_READ, 0) };
-        if is_error(status) {
-            unsafe { ((*root).close)(root) };
-            return Err(BootError::Efi("opening \\NOVA\\KERNEL.ELF", status));
+        let status = unsafe { ((*dir).open)(dir, &mut file, name.as_ptr(), FILE_MODE_READ, 0) };
+        if is_error(status) { Err(status) } else { Ok(file) }
+    }
+
+    /// Reads what the user dropped into the stick's folders. Trouble with a file only leaves that file out.
+    fn read_files(&self) -> (u64, u64) {
+        let table_pages = pages_for((MAX_BOOT_FILES * size_of::<BootFile>()) as u64);
+        let Ok(root) = self.boot_volume() else { return (0, 0) };
+        let (mut table, mut n, mut total) = (0u64, 0usize, 0u64);
+        for (folder, kind) in [(PICTURES, BootFile::PICTURE), (COMMANDS, BootFile::COMMAND)] {
+            let Ok(dir) = self.open_file(root, folder) else { continue };
+            if table == 0 {
+                table = self.alloc_kept(table_pages).unwrap_or(0);
+            }
+            while table != 0 && n < MAX_BOOT_FILES {
+                // The entry, then its name.
+                let mut raw = [0u64; 80];
+                let mut len = size_of_val(&raw);
+                // SAFETY: `raw` has `len` bytes; reading a directory gives one entry at a time.
+                let s = unsafe { ((*dir).read)(dir, &mut len, raw.as_mut_ptr().cast()) };
+                if is_error(s) || len <= size_of::<FileInfo>() {
+                    break; // the end, or a name longer than any we take (the rest stays out)
+                }
+                // SAFETY: the firmware wrote a FileInfo; `raw` is aligned for it.
+                let info = unsafe { *raw.as_ptr().cast::<FileInfo>() };
+                // SAFETY: the name is inside `raw`, whose remaining units are all initialised.
+                let wide = unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<u8>().add(size_of::<FileInfo>()).cast::<u16>(), (len - size_of::<FileInfo>()) / 2) };
+                if info.attribute & FILE_DIRECTORY != 0 || info.file_size == 0 {
+                    continue;
+                }
+                let mut f = BootFile { name: [0; 96], name_len: 0, kind, addr: 0, len: info.file_size };
+                let mut fits = true;
+                for c in char::decode_utf16(wide.iter().copied().take_while(|&c| c != 0)).map(|c| c.unwrap_or('_')) {
+                    let at = f.name_len as usize;
+                    if at + c.len_utf8() > f.name.len() {
+                        fits = false;
+                        break;
+                    }
+                    f.name_len += c.encode_utf8(&mut f.name[at..]).len() as u32;
+                }
+                let Some(name) = f.name().filter(|n| fits && !n.starts_with('.')) else { continue };
+                if f.len > MAX_BOOT_FILE || total + f.len > MAX_FILES_BYTES {
+                    println!("Files: {name} is too big, left out");
+                    continue;
+                }
+                let Some(addr) = self.alloc_kept(pages_for(f.len)) else {
+                    println!("Files: not enough memory for {name}");
+                    continue;
+                };
+                let Ok(file) = self.open_wide(dir, wide) else {
+                    self.free_pages(addr, pages_for(f.len));
+                    continue;
+                };
+                let read = self.fill(file, addr, f.len);
+                // SAFETY: opened above, used no more.
+                unsafe { ((*file).close)(file) };
+                if let Err(e) = read {
+                    println!("Files: {name}: {e}");
+                    self.free_pages(addr, pages_for(f.len));
+                    continue;
+                }
+                f.addr = addr;
+                total += f.len;
+                // SAFETY: the table has room for MAX_BOOT_FILES entries.
+                unsafe { ptr::write((table as *mut BootFile).add(n), f) };
+                n += 1;
+            }
+            // SAFETY: opened above, used no more.
+            unsafe { ((*dir).close)(dir) };
         }
+        // SAFETY: opened above, used no more.
+        unsafe { ((*root).close)(root) };
+        if n > 0 {
+            println!("Files: {n} from the boot volume ({} KiB)", total.div_ceil(1024));
+        }
+        (table, n as u64)
+    }
+
+    /// Memory the kernel leaves alone, zeroed.
+    fn alloc_kept(&self, pages: u64) -> Option<u64> {
+        let mut addr = 0u64;
+        // SAFETY: plain boot-services call with valid out-pointer.
+        let s = unsafe { (self.bs().allocate_pages)(ALLOCATE_ANY_PAGES, KEPT_DATA, pages as usize, &mut addr) };
+        if is_error(s) {
+            return None;
+        }
+        // SAFETY: firmware just gave us this memory; UEFI identity-maps RAM.
+        unsafe { ptr::write_bytes(addr as *mut u8, 0, (pages * PAGE) as usize) };
+        Some(addr)
+    }
+
+    /// Reads `size` bytes of `file` to `buf`.
+    fn fill(&self, file: *mut File, buf: u64, size: u64) -> Result<(), BootError> {
+        let mut done = 0u64;
+        while done < size {
+            let mut chunk = (size - done) as usize;
+            // SAFETY: the caller's buffer has room for `size` bytes.
+            check(unsafe { ((*file).read)(file, &mut chunk, (buf + done) as *mut u8) }, "reading the file")?;
+            if chunk == 0 {
+                return Err(BootError::Other("the file ended early"));
+            }
+            done += chunk as u64;
+        }
+        Ok(())
+    }
+
+    /// Reads the whole kernel file into fresh pages. Returns (address, size).
+    fn read_kernel(&self) -> Result<(u64, u64), BootError> {
+        let root = self.boot_volume()?;
+        let file = match self.open_file(root, KERNEL_PATH) {
+            Ok(f) => f,
+            Err(status) => {
+                // SAFETY: opened above, used no more.
+                unsafe { ((*root).close)(root) };
+                return Err(BootError::Efi("opening \\NOVA\\KERNEL.ELF", status));
+            }
+        };
 
         let result = (|| {
             let mut size = 0u64;
@@ -160,20 +291,9 @@ impl Firmware {
             }
             let pages = pages_for(size);
             let buf = self.alloc_pages(pages, "allocating memory for the kernel file")?;
-            let mut done = 0u64;
-            while done < size {
-                let mut chunk = (size - done) as usize;
-                // SAFETY: buffer has room for `size` bytes.
-                let s = unsafe { ((*file).read)(file, &mut chunk, (buf + done) as *mut u8) };
-                if is_error(s) {
-                    self.free_pages(buf, pages);
-                    return Err(BootError::Efi("reading the kernel file", s));
-                }
-                if chunk == 0 {
-                    self.free_pages(buf, pages);
-                    return Err(BootError::Other("the kernel file ended early"));
-                }
-                done += chunk as u64;
+            if let Err(e) = self.fill(file, buf, size) {
+                self.free_pages(buf, pages);
+                return Err(e);
             }
             Ok((buf, size))
         })();
@@ -420,6 +540,7 @@ fn boot(fw: &Firmware) -> Result<Infallible, BootError> {
     console::print_ucs2(st.firmware_vendor);
     println!(" (revision {:#x})", st.firmware_revision);
 
+    let report = displays::prepare(fw);
     let [framebuffer, more_screens @ ..] = fw.screens();
     if framebuffer.is_present() {
         println!(
@@ -438,6 +559,7 @@ fn boot(fw: &Firmware) -> Result<Infallible, BootError> {
     }
 
     let (kernel, elf) = load_kernel(fw)?;
+    let (files_addr, files_len) = fw.read_files();
     let nx = nova_x86::has_nx();
 
     // Kernel stack: physical pages, mapped below KERNEL_STACK_TOP.
@@ -566,6 +688,10 @@ fn boot(fw: &Firmware) -> Result<Infallible, BootError> {
                 firmware_revision: st.firmware_revision,
                 nx_enabled: nx as u32,
                 more_screens,
+                report_addr: report.0,
+                report_len: report.1,
+                files_addr,
+                files_len,
             },
         );
     }

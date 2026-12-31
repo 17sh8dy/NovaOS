@@ -204,7 +204,8 @@ def mouse_test(qmp, serial, start=(640, 400), move=(100, 50)) -> str | None:
     return None
 
 
-QCODES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", "=": "equal", "\b": "backspace"}
+QCODES = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", "=": "equal", "\b": "backspace",
+          "'": "apostrophe", ";": "semicolon", ",": "comma", "[": "bracket_left", "]": "bracket_right", "\\": "backslash"}
 
 
 def press(qmp, qcode, shift=False):
@@ -220,7 +221,9 @@ def press(qmp, qcode, shift=False):
     time.sleep(0.04)
 
 
-SHIFTED = {"|": "backslash", "&": "7", "_": "minus", "!": "1", ":": "semicolon", "*": "8", "+": "equal", "~": "grave_accent"}
+SHIFTED = {"|": "backslash", "&": "7", "_": "minus", "!": "1", ":": "semicolon", "*": "8", "+": "equal", "~": "grave_accent",
+           '"': "apostrophe", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "(": "9", ")": "0", "{": "bracket_left", "}": "bracket_right",
+           "<": "comma", ">": "dot", "?": "slash"}
 
 
 def type_text(qmp, text):
@@ -1195,7 +1198,8 @@ def desktop_test(qmp, serial) -> str | None:
         if wait_new(r"files: /bin \((\d+) entries\)", before, 5) is None:
             return "Enter on 'bin' did not open /bin"
         press(qmp, "backspace")
-        press(qmp, "down")
+        for _ in range(2):  # bin, commands, docs
+            press(qmp, "down")
         press(qmp, "ret")
         if not wait_for(r"files: /docs \(1 entries\)"):
             return "Backspace, Down, Enter did not open /docs"

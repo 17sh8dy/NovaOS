@@ -41,7 +41,7 @@ pub struct Stats {
 }
 
 const PING_ID: u16 = 0x4E56;
-const MAX_SOCKETS: usize = 8;
+const MAX_SOCKETS: usize = 32;
 const ARP_TTL_MS: u64 = 120_000;
 const ARP_RETRY_MS: u64 = 1_000;
 const ARP_TRIES: u8 = 3;
@@ -93,6 +93,8 @@ struct Socket {
     ip: Ip,
     port: u16,
     conn: tcp::Conn,
+    /// Its user is done with it: it goes as soon as the last ACK is there (or is given up on).
+    released: bool,
 }
 
 pub struct Stack {
@@ -294,7 +296,7 @@ impl Stack {
         let (conn, syn) = tcp::Conn::connect(self.random(), now);
         let id = self.next_socket;
         self.next_socket = self.next_socket.wrapping_add(1);
-        self.sockets.push(Socket { id, local_port, ip, port, conn });
+        self.sockets.push(Socket { id, local_port, ip, port, conn, released: false });
         self.send_segments(ip, local_port, port, alloc::vec![syn], now, out);
         Some(id)
     }
@@ -325,8 +327,11 @@ impl Stack {
             }
         });
         // A connection waiting for the last ACK is kept until it gets it (or times out).
-        if let Some(i) = self.sockets.iter().position(|s| s.id == id && s.conn.state() != tcp::State::LastAck) {
-            self.sockets.remove(i);
+        if let Some(i) = self.sockets.iter().position(|s| s.id == id) {
+            self.sockets[i].released = true;
+            if self.sockets[i].conn.state() != tcp::State::LastAck {
+                self.sockets.remove(i);
+            }
         }
     }
 
@@ -567,6 +572,7 @@ impl Stack {
             let id = self.sockets[i].id;
             self.with_socket(id, now, &mut out, |c, segments| c.poll(now, segments));
         }
+        self.sockets.retain(|s| !(s.released && s.conn.state() == tcp::State::Closed));
 
         self.pings.retain(|p| now.saturating_sub(p.1) < 10_000);
         self.stats.frames_out += out.len() as u64;
@@ -811,5 +817,38 @@ mod tests {
         assert_eq!((c.state(), c.error()), (tcp::State::Closed, Some("connection refused")));
         a.tcp_release(id, 2, &mut Vec::new());
         assert!(a.tcp(id).is_none());
+    }
+
+    /// A browser opens hundreds of connections one after the other: finished ones must not pile up.
+    #[test]
+    fn finished_connections_are_forgotten() {
+        let mut a = Stack::new(A_MAC, 1);
+        a.configure(lease([10, 0, 2, 15]));
+        let (me, peer) = ([10, 0, 2, 15], [10, 0, 2, 16]);
+        a.handle_frame(&build_eth(A_MAC, B_MAC, ETH_ARP, &build_arp(&Arp { op: 2, sha: B_MAC, spa: peer, tha: A_MAC, tpa: me })), 0);
+        let last = |f: &[Vec<u8>]| {
+            let ip = parse_ipv4(parse_eth(f.last().unwrap()).unwrap().payload).unwrap();
+            let t = parse_tcp(ip.src, ip.dst, ip.payload).unwrap();
+            (t.src_port, t.seq, t.flags)
+        };
+        for round in 0..100u64 {
+            let now = round * 10;
+            let mut f = Vec::new();
+            let id = a.tcp_connect(peer, 80, now, &mut f).expect("there is room for one more");
+            let (port, seq, _) = last(&f);
+            let say = |a: &mut Stack, seq: u32, ack: u32, flags: u8| {
+                let s = tcp::Segment { seq, ack, flags, window: 8000, mss: None, payload: Vec::new() };
+                a.handle_frame(&build_eth(A_MAC, B_MAC, ETH_IPV4, &build_ipv4(peer, me, PROTO_TCP, 1, 64, &build_tcp(peer, me, 80, port, &s))), now + 1)
+            };
+            say(&mut a, 500, seq.wrapping_add(1), tcp::SYN | tcp::ACK);
+            say(&mut a, 501, seq.wrapping_add(1), tcp::FIN | tcp::ACK);
+            let mut f = Vec::new();
+            a.tcp_release(id, now + 2, &mut f);
+            assert_eq!(last(&f).2, tcp::FIN | tcp::ACK);
+            assert!(a.tcp(id).is_some(), "its FIN is not acknowledged yet");
+            say(&mut a, 502, seq.wrapping_add(2), tcp::ACK);
+            a.poll(now + 5);
+            assert!(a.tcp(id).is_none());
+        }
     }
 }

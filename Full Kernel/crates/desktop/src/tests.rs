@@ -913,6 +913,58 @@ fn the_launcher_finds_apps_by_typing() {
 }
 
 #[test]
+fn a_file_is_carried_and_dropped() {
+    let mut d = full_desk(false);
+    let c = d.content_rect(catalog::TERMINAL).unwrap();
+    d.pointer_moved(c.x + 9, c.y + 9);
+    assert!(d.press().contains(&Event::Click(catalog::TERMINAL, 9, 9)));
+    d.carry("cat.png");
+    assert!(d.release().is_empty(), "a click without a drag drops nothing");
+    d.press();
+    d.carry("cat.png");
+    d.take_damage();
+    d.pointer_moved(1240, 600);
+    assert!(d.carry_rect().is_some());
+    whole_and_pieces_agree(&d, "a carried file");
+    assert_eq!(d.release(), vec![Event::Dropped(Hit::Desktop)]);
+    assert!(d.carry_rect().is_none());
+    // Onto the Recycle Bin.
+    let bin = catalog::APPS.iter().position(|a| a.id == catalog::BIN).unwrap();
+    let (x, y) = center(d.icon_rect(bin));
+    d.pointer_moved(c.x + 9, c.y + 9);
+    d.press();
+    d.carry("cat.png");
+    d.pointer_moved(x, y);
+    assert_eq!(d.release(), vec![Event::Dropped(Hit::Icon(catalog::BIN))]);
+}
+
+#[test]
+fn delete_means_the_icons_only_after_a_click_on_one() {
+    let mut d = full_desk(false);
+    let (x, y) = center(d.icon_rect(2));
+    click(&mut d, x, y);
+    assert_eq!(d.icons_to_delete(), [catalog::NOTES]);
+    let c = d.content_rect(catalog::TERMINAL).unwrap();
+    click(&mut d, c.x + 5, c.y + 5);
+    assert!(d.icons_to_delete().is_empty(), "the window has the keyboard again");
+}
+
+#[test]
+fn a_picture_fills_every_monitor() {
+    let mut d = Desktop::with_monitors(&[(400, 300), (300, 200)], "x");
+    // Left half red, right half blue, much wider than the monitors.
+    d.set_picture(Some(Canvas::from_pixels(1000, (0..100_000).map(|i| if i % 1000 < 500 { 0xFF0000 } else { 0x0000FF }).collect())));
+    assert!(d.has_picture());
+    let at = |d: &Desktop, x, y| d.wallpaper.get(x, y).unwrap();
+    for (x, y) in [(2, 2), (150, 299), (402, 2), (500, 199)] {
+        assert_eq!(at(&d, x, y), 0xFF0000, "{x},{y}");
+    }
+    assert_eq!((at(&d, 399, 150), at(&d, 690, 100)), (0x0000FF, 0x0000FF));
+    d.set_picture(None);
+    assert_ne!(at(&d, 2, 2), 0xFF0000);
+}
+
+#[test]
 fn right_click_menus_do_what_they_say() {
     let mut d = full_desk(false);
     let label = |d: &Desktop, want: &str| d.popup_items().unwrap().into_iter().find(|(l, _)| l == want).unwrap_or_else(|| panic!("no {want}")).1;
@@ -933,12 +985,19 @@ fn right_click_menus_do_what_they_say() {
     assert_eq!(d.hit(x, y), Hit::Popup, "nothing to restore");
     let (x, y) = center(label(&d, "Close"));
     assert_eq!(click(&mut d, x, y), vec![Event::Closed(catalog::FILES)]);
-    // An icon's menu can take it off the desktop.
+    // An icon's menu can delete the app, but not one that is needed.
+    let (x, y) = center(d.icon_rect(1));
+    d.pointer_moved(x, y);
+    d.press_right();
+    let (x, y) = center(label(&d, "Delete"));
+    assert_eq!(d.hit(x, y), Hit::Popup, "Files stays");
+    assert!(click(&mut d, x, y).is_empty());
+    d.overlay_key(KeyIn::Escape);
     let (x, y) = center(d.icon_rect(2));
     d.pointer_moved(x, y);
     assert!(d.press_right().contains(&Event::Selected(vec![catalog::NOTES])));
-    let (x, y) = center(label(&d, "Remove from desktop"));
-    assert_eq!(click(&mut d, x, y), vec![Event::Command(Cmd::Set(settings::SetAct::Flip(settings::Key::AppIcon(2))))]);
+    let (x, y) = center(label(&d, "Delete"));
+    assert_eq!(click(&mut d, x, y), vec![Event::Command(Cmd::Remove(catalog::NOTES))]);
     // Inside an app the app decides; a click elsewhere only closes the menu.
     let c = d.content_rect(catalog::TERMINAL).unwrap();
     d.pointer_moved(c.x + 5, c.y + 6);

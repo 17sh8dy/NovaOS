@@ -1,0 +1,10 @@
+[package]
+name = "nova-sh"
+description = "The Nova shell's language (parser and evaluator) and its text and file tools, free of system calls."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-desktop = { path = "../desktop" }
+nova-crypto = { path = "../crypto" }

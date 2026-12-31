@@ -11,13 +11,16 @@
 //! /system/browsers/      one file per installed browser: its name, holding the program's path
 //! /system/logs/boot.log  the log of the latest boot
 //! /documents/            your files (Notes saves here by default)
+//! /pictures/             your pictures: any of them can be the background
+//! /commands/             your own shell commands, one script per file
 //! ```
 //!
-//! Created at boot when missing. On a Nova disk it survives a restart; on the
+//! Created at boot when missing, and kept: nobody can delete them (`protect`). On a Nova disk it survives a restart; on the
 //! RAM root of a `-NoDisks` build it lasts until restart. Nova only writes to a
 //! disk that already holds a NovaFS (one the user formatted for Nova).
 
 use crate::log::SpinLock;
+use crate::bootfiles::{self, COMMANDS, PICTURES};
 use crate::{files, kprintln};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -52,15 +55,32 @@ programs. The disk is not encrypted: whoever holds it can read your files.
 
   logs/boot.log   everything the kernel printed during the latest boot
 
-Your own files go in /documents (Notes saves there by default).
+None of this can be deleted, nor can the folders below; what you put into
+those folders can.
+
+Your own files go in /documents (Notes saves there by default). Pictures in
+/pictures can be the background (Settings, Personalization). Files in
+/commands are commands of your own for the Terminal (type 'help custom').
 ";
 
 static CURRENT: SpinLock<Option<Settings>> = SpinLock::new(None);
 static PROGRESS: SpinLock<Option<Progress>> = SpinLock::new(None);
 
+/// What must never disappear, whoever asks: Nova's own folder with everything in it, and the folders the
+/// apps use (not what people put into them). Again after `format` made a new file system.
+pub fn protect(vfs: &mut nova_fs::vfs::Vfs) {
+    vfs.keep("/system", true);
+    vfs.keep_not_inside(BROWSERS);
+    for dir in ["/documents", PICTURES, COMMANDS, nova_fs::trash::DIR, "/bin"] {
+        vfs.keep(dir, false);
+    }
+}
+
 /// Makes sure the folders exist and loads the settings (after the file systems are mounted).
 pub fn init() {
+    protect(&mut files::VFS.lock());
     make_folders();
+    bootfiles::unpack();
     let (loaded, setup) = {
         let mut vfs = files::VFS.lock();
         (vfs.read_file(SETTINGS).ok(), vfs.read_file(SETUP).ok())
@@ -75,7 +95,11 @@ pub fn init() {
     let s = match loaded {
         Some(bytes) => Settings::parse(&String::from_utf8_lossy(&bytes)),
         None => {
-            let s = Settings::default();
+            // A picture called "background" on the stick is the background without asking.
+            let picture = files::VFS.lock().readdir(PICTURES).ok().and_then(|l| {
+                l.into_iter().map(|e| e.name).find(|n| nova_image::is_picture(n) && n.rsplit_once('.').is_some_and(|(stem, _)| stem.eq_ignore_ascii_case("background")))
+            });
+            let s = Settings { picture: picture.map_or_else(String::new, |n| alloc::format!("{PICTURES}/{n}")), ..Settings::default() };
             let _ = files::VFS.lock().write_file(SETTINGS, s.to_text().as_bytes());
             s
         }
@@ -92,7 +116,7 @@ pub fn init() {
 /// The folders Nova expects, and the text that explains them.
 fn make_folders() {
     let mut vfs = files::VFS.lock();
-    for dir in ["/system", "/system/logs", BROWSERS, "/documents"] {
+    for dir in ["/system", "/system/logs", BROWSERS, "/documents", PICTURES, COMMANDS] {
         if vfs.stat(dir).is_err() {
             let _ = vfs.mkdir(dir);
         }

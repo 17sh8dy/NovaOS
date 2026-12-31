@@ -12,7 +12,7 @@
 
 use crate::files::VFS;
 use crate::gui::{self, BIN, BROWSER, CALC, FILES, LOCK, NOTES, PASSWORD, RESTART, SETTINGS, SYSTEM, TERMINAL};
-use crate::{auth, cpu, files, heap, interrupts, kprintln, pmm, process, ps2, rtc, sched, xhci};
+use crate::{auth, cpu, files, heap, interrupts, kprintln, pictures, pmm, process, ps2, rtc, sched, xhci};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -24,6 +24,7 @@ use nova_desktop::{Event, Hit};
 use nova_desktop::lock::{LockKey, Mode, Outcome};
 use nova_desktop::notes::NotesReq;
 use nova_desktop::ui::KeyIn;
+use nova_desktop::vexa::VexaReq;
 use nova_desktop::apps::{Entry, Nav, PREVIEW_BYTES, Request, TRASH, join};
 use nova_fs::NodeKind;
 use nova_gfx::{Icon, Rect};
@@ -79,7 +80,9 @@ fn list(path: &str) -> Result<Vec<Entry>, String> {
         .map(|e| {
             let dir = e.kind == NodeKind::Dir;
             let size = if dir { 0 } else { vfs.stat(&join(path, &e.name)).map_or(0, |s| s.size) };
-            Entry { name: e.name, dir, size }
+            let full = join(path, &e.name);
+            let kept = vfs.holds_kept(&full) || vfs.holds_guarded(&full) || vfs.is_mounted(&full);
+            Entry { name: e.name, dir, size, kept }
         })
         .collect())
 }
@@ -123,6 +126,13 @@ fn fulfil(req: Option<Request>) {
                 g.files.set_listing(&path, listing);
                 g.render_files();
             });
+            // Where each one is on screen (for the tests).
+            let rows = gui::with(|g| {
+                let c = g.desk.content_rect(FILES)?;
+                let all = g.files.names().into_iter().enumerate().filter_map(|(i, n)| g.files.row_center(i, c.w, c.h).map(|(x, y)| alloc::format!("{n} at ({}, {})", c.x + x, c.y + y)));
+                Some(all.collect::<Vec<_>>().join(", "))
+            });
+            kprintln!("files: rows: {}", rows.flatten().unwrap_or_default());
         }
         Some(Request::Trash(path)) => {
             let r = nova_fs::trash::trash(&mut VFS.lock(), &path);
@@ -154,10 +164,14 @@ fn fulfil(req: Option<Request>) {
                 kprintln!("files: preview {path} ({} bytes)", d.len());
             }
             let short = String::from(path.rsplit('/').next().unwrap_or(&path));
+            let picture = data.is_ok() && nova_image::is_picture(&short);
             gui::with(|g| {
-                g.files.set_preview(&short, data);
+                g.files.set_preview(&short, if picture { Ok(b"One moment...".to_vec()) } else { data });
                 g.render_files();
             });
+            if picture {
+                pictures::preview(&path);
+            }
         }
         None => {
             gui::with(|g| g.render_files());
@@ -464,6 +478,7 @@ pub fn enter() {
         return;
     }
     apply(&crate::system::settings());
+    crate::vexa::read_bookmarks();
     if files::root_disk().is_none() {
         notify(Icon::HardDrive, Tone::Warning, "Not kept after restart", "Nova has no disk of its own here, so files and settings live in memory.", Some(Cmd::Settings(Cat::Privacy)));
     }
@@ -484,7 +499,7 @@ fn restart() -> ! {
 }
 
 /// The System window's lines (gathered outside the GUI lock).
-fn system_lines() -> Vec<(String, String)> {
+pub fn system_lines() -> Vec<(String, String)> {
     let mut l: Vec<(String, String)> = Vec::new();
     let mut add = |a: &str, b: String| l.push((String::from(a), b));
     add("", String::from("Nova OS - Full Kernel"));
@@ -513,6 +528,7 @@ fn system_lines() -> Vec<(String, String)> {
     }
     let boot = gui::with(|g| g.boot_lines.clone()).unwrap_or_default();
     l.extend(boot);
+    l.extend(crate::bootfiles::display_report().into_iter().map(|t| (String::from("Display"), String::from(t.trim()))));
     l
 }
 
@@ -564,19 +580,53 @@ fn open_app(id: u32) {
     log_controls(id);
 }
 
-/// The installed browser to open: the chosen one, or any if that one is not there.
+/// The browser that was chosen instead of Vexa, if there is one and it is still installed.
 fn browser() -> Option<(String, String)> {
     let chosen = crate::system::settings().browser;
-    let mut all = crate::system::browsers();
-    let i = all.iter().position(|(n, _)| n.eq_ignore_ascii_case(&chosen)).unwrap_or(0);
-    (!all.is_empty()).then(|| all.swap_remove(i))
+    crate::system::browsers().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(&chosen))
 }
 
-/// Starts the browser. Programs have no windows of their own yet: what it prints appears in the Terminal.
+/// Opens a web address in Vexa.
+pub fn open_address(address: &str) -> Result<String, String> {
+    if !crate::system::settings().has_app(BROWSER) {
+        return Err(String::from("Vexa was deleted; Settings, Apps brings it back"));
+    }
+    show_vexa();
+    let req = gui::with(|g| {
+        let r = g.vexa.go(address);
+        g.render_vexa();
+        r
+    });
+    crate::vexa::request(req.flatten());
+    Ok(String::new())
+}
+
+fn show_vexa() {
+    gui::with(|g| {
+        g.show(BROWSER);
+        g.render_vexa();
+    });
+    log_geometry(BROWSER, "opened");
+}
+
+/// Draws Vexa after a key or click, and does what it asked for.
+fn vexa_did(req: Option<VexaReq>) {
+    let moved = gui::with(|g| {
+        g.render_vexa();
+        !g.vexa.loading()
+    });
+    crate::vexa::request(req);
+    if moved == Some(true) {
+        log_controls(BROWSER);
+    }
+}
+
+/// Opens the browser: Vexa, or the program that was chosen instead. Programs have no windows of their own
+/// yet: what they print appears in the Terminal.
 fn open_browser() {
     let Some((name, path)) = browser() else {
-        notify(Icon::Globe, Tone::Warning, "The browser is gone", "Its program is no longer on the disk.", Some(Cmd::Settings(Cat::Apps)));
-        facts_changed();
+        show_vexa();
+        log_controls(BROWSER);
         return;
     };
     show_terminal();
@@ -590,7 +640,7 @@ fn open_browser() {
 }
 
 /// Logs where an app's buttons are on screen (for the tests).
-fn log_controls(id: u32) {
+pub fn log_controls(id: u32) {
     let line = gui::with(|g| {
         let c = g.desk.content_rect(id)?;
         let (w, h) = (c.w, c.h);
@@ -604,6 +654,7 @@ fn log_controls(id: u32) {
                 let parts: Vec<String> = ["back", "forward", "up", "delete", "restore", "empty"].iter().filter_map(|n| g.files.button_center(n, w).map(|p| alloc::format!("{n} at {}", at(p)))).collect();
                 Some(alloc::format!("files: buttons: {}", parts.join(", ")))
             }
+            BROWSER => Some(alloc::format!("vexa: at {}: {}", g.vexa.address(), g.vexa.describe(w, h, (c.x, c.y)))),
             SETTINGS => Some(alloc::format!("settings: controls: {}", g.settings.describe(w, h, (c.x, c.y)))),
             NOTES => {
                 let (sx, sy) = g.notes.tool_center("Save")?;
@@ -633,6 +684,17 @@ fn rerender(id: u32) {
             gui::with(|g| g.render_calc());
         }
         SETTINGS => refresh_settings(),
+        BROWSER => {
+            let again = gui::with(|g| {
+                let (w, h) = g.content_size(BROWSER);
+                let r = g.vexa.resize(w, h);
+                g.render_vexa();
+                r
+            });
+            for r in again.unwrap_or_default() {
+                crate::vexa::request(Some(r));
+            }
+        }
         _ => {}
     }
 }
@@ -652,9 +714,10 @@ fn facts() -> Facts {
         id: auth::id_text(),
         keeps: files::root_disk().is_some(),
         stored: String::from(crate::system::stored_where()),
-        browsers: crate::system::browsers().into_iter().map(|(n, _)| n).collect(),
+        browsers: core::iter::once(String::from(nova_desktop::settings::VEXA)).chain(crate::system::browsers().into_iter().map(|(n, _)| n)).collect(),
         setup_open: crate::system::progress().later,
         about,
+        pictures: pictures::list(gui::with(|g| g.desk.state(SETTINGS)).flatten() == Some(nova_desktop::State::Open), facts_changed),
         monitors: gui::with(|g| g.desk.monitors().iter().map(|m| (m.w, m.h)).collect()).unwrap_or_default(),
     }
 }
@@ -725,8 +788,144 @@ fn hour() -> u8 {
     rtc::now().map(local_time).map_or(12, |t| t.hour)
 }
 
+// ---- What the shell's commands do on the desktop ----
+
+/// The apps that are there, as they are called.
+pub fn app_names() -> Vec<String> {
+    let s = crate::system::settings();
+    nova_desktop::catalog::APPS.iter().filter(|a| s.has_app(a.id)).map(|a| String::from(a.name)).collect()
+}
+
+fn app_called(what: &str) -> Option<u32> {
+    let want = what.to_lowercase();
+    let known = |n: &str| n.to_lowercase() == want || n.to_lowercase().replace(' ', "") == want;
+    let s = crate::system::settings();
+    let id = nova_desktop::catalog::APPS.iter().find(|a| known(a.name)).map(|a| a.id).or(match want.as_str() {
+        "calc" => Some(CALC),
+        "browser" => Some(BROWSER),
+        "bin" | "trash" => Some(BIN),
+        _ => None,
+    })?;
+    s.has_app(id).then_some(id)
+}
+
+/// `open THING`: an app by its name, or a file or folder (`path` is what the name means as one).
+pub fn open_thing(what: &str, path: &str) -> Result<String, String> {
+    if locked() {
+        return Err(String::from("the screen is locked"));
+    }
+    if let Some(id) = app_called(what) {
+        open_app(id);
+        return Ok(String::new());
+    }
+    let web = what.starts_with("http://") || what.starts_with("https://") || what.starts_with("www.");
+    if web && let Some(to) = nova_web::url::typed(what) {
+        return open_address(&to);
+    }
+    let st = VFS.lock().stat(path).map_err(|e| alloc::format!("{what}: no app of that name, and as a file: {e}"))?;
+    if st.kind == NodeKind::Dir {
+        gui::with(|g| g.show(FILES));
+        log_geometry(FILES, "opened");
+        fulfil(Some(Request::List(String::from(path))));
+        return Ok(String::new());
+    }
+    if nova_image::is_picture(path) {
+        let (dir, _) = path.rsplit_once('/').unwrap_or(("/", ""));
+        gui::with(|g| g.show(FILES));
+        log_geometry(FILES, "opened");
+        fulfil(Some(Request::List(String::from(if dir.is_empty() { "/" } else { dir }))));
+        fulfil(Some(Request::Preview(String::from(path))));
+        return Ok(String::new());
+    }
+    edit_file(path)
+}
+
+pub fn close_thing(what: &str) -> Result<String, String> {
+    let id = app_called(what).ok_or_else(|| alloc::format!("there is no app called '{what}' (see 'apps')"))?;
+    gui::with(|g| g.desk.close(if id == BIN { FILES } else { id }));
+    Ok(String::new())
+}
+
+/// Opens a text file in Notes.
+pub fn edit_file(path: &str) -> Result<String, String> {
+    if !crate::system::settings().has_app(NOTES) {
+        return Err(String::from("Notes was deleted; Settings, Apps brings it back"));
+    }
+    gui::with(|g| g.show(NOTES));
+    log_geometry(NOTES, "opened");
+    let req = gui::with(|g| g.notes.request_open(path)).flatten();
+    notes_request(req);
+    Ok(String::new())
+}
+
+/// Changes one line of the settings file.
+pub fn change_setting(key: &str, value: &str) -> Result<(), String> {
+    let now = crate::system::settings();
+    let text = now.to_text();
+    let named = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+    if !text.lines().any(|l| !l.starts_with('#') && named(l)) {
+        return Err(alloc::format!("there is no setting called '{key}' (setting alone lists them)"));
+    }
+    let lines: Vec<String> = text.lines().map(|l| if named(l) { alloc::format!("{key} = {value}") } else { String::from(l) }).collect();
+    let new = Settings::parse(&lines.join("\n"));
+    let line = new.to_text().lines().find(|l| named(l)).map(String::from).unwrap_or_default();
+    // What was not understood became the default instead.
+    if new == now || !line.split_once('=').is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case(value)) {
+        return if new == now && line.to_lowercase().ends_with(&value.to_lowercase()) { Ok(()) } else { Err(alloc::format!("'{value}' is not something {key} can be (it is: {})", text.lines().find(|l| named(l)).unwrap_or(""))) };
+    }
+    change_settings(new);
+    facts_changed();
+    Ok(())
+}
+
+pub fn notify_from_shell(text: &str) {
+    notify(Icon::Bell, Tone::Info, "Message", text, None);
+}
+
+/// The monitors as Nova uses them, and what the firmware said about them at the start.
+pub fn screens() -> Vec<String> {
+    let mut l = gui::with(|g| {
+        let main = g.desk.main_rect();
+        g.desk.monitors().iter().enumerate().map(|(i, m)| alloc::format!("  {}: {} x {}, starting at {}, {}{}", i + 1, m.w, m.h, m.x, m.y, if *m == main { " (main)" } else { "" })).collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    l.push(String::from("What the firmware offered at the start:"));
+    l.extend(crate::bootfiles::display_report().into_iter().map(|r| alloc::format!("  {r}")));
+    l
+}
+
+pub fn date_text() -> String {
+    match rtc::now().map(local_time) {
+        Some(t) => alloc::format!("{}, {:02}:{:02}:{:02}", format_date(&t), t.hour, t.minute, t.second),
+        None => String::from("the clock cannot be read"),
+    }
+}
+
+/// Files were changed by a command: the Files window shows them if it is open.
+pub fn files_changed() {
+    if gui::with(|g| g.desk.state(FILES)).flatten().is_some_and(|s| s != nova_desktop::State::Closed) {
+        refresh_files(None);
+    }
+}
+
+/// Makes `path` the background, from now on.
+pub fn set_background(path: &str) {
+    let mut s = crate::system::settings();
+    if s.picture != path {
+        s.picture = String::from(path);
+        change_settings(s);
+    }
+}
+
+/// A picture could not be the background: say why, and go back to the wallpaper.
+fn no_background(path: &str, why: &str) {
+    notify(Icon::Image, Tone::Warning, "Background not changed", &alloc::format!("{}: {why}.", path.rsplit('/').next().unwrap_or(path)), Some(Cmd::Settings(Cat::Personal)));
+    set_background("");
+}
+
 /// Makes the desktop follow these settings.
 fn apply(s: &Settings) {
+    pictures::background(&s.picture, no_background);
     if let Some(t) = rtc::now().map(local_time) {
         gui::set_clock(&format_clock(&t));
     }
@@ -816,6 +1015,7 @@ const FILE_DELETE: u32 = 3;
 const FILE_RESTORE: u32 = 4;
 const FILE_EMPTY: u32 = 5;
 const FILE_UP: u32 = 6;
+const FILE_BACKGROUND: u32 = 7;
 
 /// A right-click at (x, y) in Files: selects what is there and opens its menu.
 fn files_menu(x: i32, y: i32) {
@@ -831,7 +1031,9 @@ fn files_menu(x: i32, y: i32) {
         g.render_files();
         let e = g.files.selected().filter(|e| e.name != "..").cloned();
         let any = e.is_some();
-        let file = e.is_some_and(|e| !e.dir);
+        let kept = e.as_ref().is_some_and(|e| e.kept);
+        let picture = e.as_ref().is_some_and(|e| !e.dir && nova_image::is_picture(&e.name));
+        let file = e.is_some_and(|e| !e.dir) && g.desk.look().has_app(NOTES);
         let items = if g.files.in_trash() {
             alloc::vec![
                 Item::new(Icon::Undo2, "Restore", Cmd::App(FILE_RESTORE)).when(any),
@@ -841,8 +1043,9 @@ fn files_menu(x: i32, y: i32) {
             alloc::vec![
                 Item::new(Icon::FolderOpen, "Open", Cmd::App(FILE_OPEN)).when(any),
                 Item::new(Icon::NotebookPen, "Edit in Notes", Cmd::App(FILE_EDIT)).when(file),
+                Item::new(Icon::Image, "Set as background", Cmd::App(FILE_BACKGROUND)).when(picture),
                 Item::new(Icon::ArrowUp, "Up one folder", Cmd::App(FILE_UP)).when(g.files.path != "/"),
-                Item::new(Icon::Trash2, "Delete", Cmd::App(FILE_DELETE)).when(any),
+                Item::new(Icon::Trash2, "Delete", Cmd::App(FILE_DELETE)).when(any && !kept),
             ]
         };
         let (px, py) = g.desk.pointer();
@@ -866,6 +1069,12 @@ fn file_command(n: u32) {
         FILE_RESTORE => Nav::Restore,
         FILE_UP => Nav::Back,
         FILE_EDIT => return edit_in_notes(),
+        FILE_BACKGROUND => {
+            if let Some(p) = gui::with(|g| g.files.selected().map(|e| join(&g.files.path, &e.name))).flatten() {
+                set_background(&p);
+            }
+            return;
+        }
         FILE_EMPTY => return fulfil(Some(Request::EmptyTrash)),
         _ => return,
     };
@@ -875,6 +1084,37 @@ fn file_command(n: u32) {
     })
     .flatten();
     fulfil(req);
+}
+
+/// Deletes an app from the desktop and the launcher, if it is one that can go.
+fn remove_app(id: u32) {
+    let label = name(id);
+    let Some(i) = nova_desktop::catalog::removable(id) else {
+        kprintln!("desktop: {label} cannot be deleted");
+        notify(Icon::ShieldCheck, Tone::Info, "That one stays", &alloc::format!("{label} is a part Nova needs, so it cannot be deleted."), None);
+        return;
+    };
+    if crate::system::settings().has_app(id) {
+        gui::with(|g| g.desk.close(id));
+        set(SetAct::Flip(SetKey::AppIcon(i)));
+        kprintln!("desktop: {label} deleted");
+        notify(Icon::Trash2, Tone::Info, &alloc::format!("{label} was deleted"), "Changed your mind? Click here: Settings, Apps brings it back.", Some(Cmd::Settings(Cat::Apps)));
+    }
+}
+
+/// The file being dragged out of Files.
+static CARRIED: crate::log::SpinLock<Option<String>> = crate::log::SpinLock::new(None);
+
+/// A file from Files was dropped there.
+fn dropped(on: Hit) {
+    let Some(path) = CARRIED.with(Option::take) else { return };
+    kprintln!("desktop: {path} dropped");
+    match on {
+        Hit::Icon(BIN) => fulfil(Some(Request::Trash(path))),
+        Hit::Desktop | Hit::Icon(_) if nova_image::is_picture(&path) => set_background(&path),
+        Hit::Desktop | Hit::Icon(_) => notify(Icon::Image, Tone::Info, "Not a picture", "Drop a PNG, JPEG or BMP file here to make it the background, or any file on the Recycle Bin to delete it.", None),
+        _ => {}
+    }
 }
 
 /// Carries out a menu entry, a notification or a button of the panel.
@@ -889,6 +1129,7 @@ fn command(cmd: Cmd) {
         Cmd::Lock => lock_now(),
         Cmd::Setup => open_setup(),
         Cmd::App(n) => file_command(n),
+        Cmd::Remove(id) => remove_app(id),
         // The desktop did the others itself.
         _ => {}
     }
@@ -920,6 +1161,9 @@ fn key_in(i: Input) -> Option<KeyIn> {
 
 /// Files' Ctrl+E: edit the selected file in Notes.
 fn edit_in_notes() {
+    if !crate::system::settings().has_app(NOTES) {
+        return;
+    }
     let path = gui::with(|g| g.files.selected().filter(|e| !e.dir).map(|e| join(&g.files.path, &e.name))).flatten();
     let Some(path) = path else { return };
     gui::with(|g| g.show(NOTES));
@@ -1005,17 +1249,30 @@ fn handle(e: Event) {
             .unwrap_or(SettingsOut::None);
             settings_out(out);
         }
-        Event::Click(FILES, x, y) => {
+        Event::Click(BROWSER, x, y) => {
             let req = gui::with(|g| {
-                let (w, h) = g.content_size(FILES);
-                g.files.click(x, y, w, h)
+                let (w, h) = g.content_size(BROWSER);
+                g.vexa.click(x, y, w, h)
             })
             .flatten();
+            vexa_did(req);
+        }
+        Event::Click(FILES, x, y) => {
+            let (file, req) = gui::with(|g| {
+                let (w, h) = g.content_size(FILES);
+                (g.files.file_at(x, y, w, h), g.files.click(x, y, w, h))
+            })
+            .unwrap_or((None, None));
+            if let Some(f) = file {
+                gui::with(|g| g.desk.carry(f.rsplit('/').next().unwrap_or(&f)));
+                CARRIED.with(|c| *c = Some(f));
+            }
             fulfil(req);
         }
         Event::Click(..) => {}
         Event::Context(FILES, x, y) => files_menu(x, y),
         Event::Context(..) => {}
+        Event::Dropped(on) => dropped(on),
         Event::Command(cmd) => command(cmd),
         Event::Panel(open) => {
             let line = gui::with(|g| nova_desktop::ui::describe(&g.desk.panel_widgets(), (0, 0))).unwrap_or_default();
@@ -1074,6 +1331,13 @@ fn ui_key(input: Input) {
         }
         return;
     }
+    let icons = gui::with(|g| g.desk.icons_to_delete()).unwrap_or_default();
+    if matches!(input.action, Action::Key(Key::Delete)) && !icons.is_empty() {
+        for id in icons {
+            remove_app(id);
+        }
+        return;
+    }
     let focused = gui::with(|g| g.desk.focused()).flatten();
     let Some(k) = key_in(input) else { return };
     match focused {
@@ -1087,6 +1351,21 @@ fn ui_key(input: Input) {
                 if let Some(d) = d {
                     kprintln!("calc: display {d}");
                 }
+            }
+            return;
+        }
+        Some(BROWSER) => {
+            let place = |v: &nova_desktop::vexa::Vexa| (String::from(v.address()), v.scroll(), v.tab_count());
+            let (req, moved) = gui::with(|g| {
+                let before = place(&g.vexa);
+                let r = g.vexa.key(k);
+                g.render_vexa();
+                (r, before != place(&g.vexa))
+            })
+            .unwrap_or((None, false));
+            crate::vexa::request(req);
+            if moved {
+                log_controls(BROWSER);
             }
             return;
         }
@@ -1146,6 +1425,12 @@ fn wheel(x: i32, y: i32, amount: i8) {
         }
         if g.desk.setup_shown() {
             g.desk.setup_wheel(amount as i32);
+            return true;
+        }
+        if matches!(g.desk.hit(x, y), Hit::Content(BROWSER, ..)) {
+            if g.vexa.wheel(amount as i32) {
+                g.render_vexa();
+            }
             return true;
         }
         if !matches!(g.desk.hit(x, y), Hit::Content(SETTINGS, ..)) {

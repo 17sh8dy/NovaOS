@@ -98,8 +98,11 @@ pub fn root_disk() -> Option<usize> {
     }
 }
 
-/// How much RAM `/tmp` (and a RAM-only `/`) may hold.
+/// How much RAM `/tmp` may hold.
 const RAM_FS_BYTES: u64 = 32 << 20;
+
+/// How much RAM `/` may hold when it is not on a disk: room for the pictures of the boot volume too.
+const RAM_ROOT_BYTES: u64 = 192 << 20;
 
 /// The disks found at boot: (number, model, bytes, bus name).
 pub fn disks() -> Vec<(usize, String, u64, &'static str)> {
@@ -142,7 +145,7 @@ pub fn init(devices: &[pci::PciDevice]) {
             crate::kprintln!("vfs: mounted NovaFS from disk {i} at /");
         }
         None => {
-            let _ = vfs.mount("/", Box::new(TmpFs::new(RAM_FS_BYTES)));
+            let _ = vfs.mount("/", Box::new(TmpFs::new(RAM_ROOT_BYTES)));
             crate::kprintln!("vfs: no NovaFS on any disk; / is a RAM file system (use 'format DISK erase' to create one)");
         }
     }
@@ -157,6 +160,7 @@ pub fn format_disk(index: usize) -> Result<(), FsError> {
     let mut vfs = VFS.lock();
     *vfs = Vfs::new();
     crate::auth::guard(&mut vfs);
+    crate::system::protect(&mut vfs);
     vfs.mount("/", Box::new(fs))?;
     vfs.mount("/tmp", Box::new(TmpFs::new(RAM_FS_BYTES)))?;
     ROOT_DISK.store(index, Ordering::SeqCst);

@@ -37,12 +37,12 @@ class Failed(Exception):
 class Nova:
     """One boot. Leaving the `with` block cuts the power."""
 
-    def __init__(self, what, extra=()):
+    def __init__(self, what, extra=(), net=False):
         print(f"--- {what}")
         self.serial = q.BUILD / "serial.log"
         self.serial.unlink(missing_ok=True)
         port = t.free_port()
-        args = q.base_args(q.find_qemu()) + ["-display", "none", "-serial", "file:serial.log", "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off", *extra]
+        args = q.base_args(q.find_qemu(), net=net) + ["-display", "none", "-serial", "file:serial.log", "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off", *extra]
         self.proc = subprocess.Popen(args, cwd=q.BUILD, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         self.mark = 0
         try:
@@ -172,7 +172,7 @@ def run():
         n.type("cat /system/setup\n")
         n.wait(r"con: later = yes")
         # Back to a new installation: no settings, setup not seen.
-        n.type("rm /system/setup\nrm /system/settings\n")
+        n.type("write /system/setup step = 0\nwrite /system/settings new = yes\n")  # (nobody can delete them)
         n.type("account\n")
         first_id = n.wait(r"con: NovaOS ID +([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})").group(1)
         n.type("sync\n")
@@ -310,6 +310,12 @@ def run():
         n.wait(r"con: installed \d+ programs")
         n.type("write /system/browsers/Demo /bin/hello\n")
         n.wait(r"con: wrote")
+        n.keys("meta_l")
+        menu = n.wait(r"desktop: menu opened: (.*)").group(1)
+        need("Vexa" in menu, "Vexa is the browser as long as no other is chosen")
+        n.keys("esc")
+        n.type("setting browser Demo\n")
+        n.wait(r"settings: look .* browser Demo")
         n.keys("meta_l")
         menu = n.wait(r"desktop: menu opened: (.*)").group(1)
         need("Ghost" not in menu, "a browser whose program does not exist is offered")

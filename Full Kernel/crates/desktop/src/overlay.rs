@@ -31,6 +31,8 @@ pub enum Cmd {
     Dismiss(usize),
     /// An app's own menu entry.
     App(u32),
+    /// Delete an app from the desktop and the launcher (its id).
+    Remove(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,17 +238,14 @@ impl Desktop {
         match hit {
             Hit::Desktop => alloc::vec![
                 Item::new(Icon::Palette, "Personalize", Cmd::Settings(Cat::Personal)),
-                Item::new(Icon::LayoutGrid, "Desktop icons", Cmd::Settings(Cat::Apps)),
+                Item::new(Icon::LayoutGrid, "Apps", Cmd::Settings(Cat::Apps)),
                 Item::new(Icon::Folder, "Open Files", Cmd::Open(catalog::FILES)),
                 Item::new(Icon::Terminal, "Open Terminal", Cmd::Open(catalog::TERMINAL)),
                 Item::new(Icon::Lock, "Lock", Cmd::Lock),
             ],
             Hit::Icon(id) => {
-                let mut v = alloc::vec![Item::new(Icon::ArrowRight, "Open", Cmd::Open(id))];
-                if let Some(i) = catalog::APPS.iter().position(|a| a.id == id) {
-                    v.push(Item::new(Icon::X, "Remove from desktop", Cmd::Set(SetAct::Flip(Key::AppIcon(i)))));
-                }
-                v
+                // What Nova needs has the entry too, greyed out: that says it on the spot.
+                alloc::vec![Item::new(Icon::ArrowRight, "Open", Cmd::Open(id)), Item::new(Icon::Trash2, "Delete", Cmd::Remove(id)).when(catalog::removable(id).is_some())]
             }
             Hit::TaskButton(id) | Hit::Title(id) => window(id),
             Hit::Taskbar | Hit::Launcher | Hit::Tray => alloc::vec![

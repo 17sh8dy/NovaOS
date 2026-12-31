@@ -4,19 +4,19 @@ version = 4
 
 [[package]]
 name = "nova-acpi"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-apic"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-auth"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-boot"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-bootinfo",
  "nova-elf",
@@ -26,50 +26,56 @@ dependencies = [
 
 [[package]]
 name = "nova-bootinfo"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-console"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-crypto"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-auth",
 ]
 
 [[package]]
 name = "nova-desktop"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-auth",
  "nova-gfx",
+ "nova-image",
+ "nova-web",
 ]
 
 [[package]]
 name = "nova-elf"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-fs"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-gfx"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-heap"
-version = "0.2.0"
+version = "0.2.5"
+
+[[package]]
+name = "nova-image"
+version = "0.2.5"
 
 [[package]]
 name = "nova-kbd"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-kernel"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-acpi",
  "nova-apic",
@@ -82,6 +88,7 @@ dependencies = [
  "nova-fs",
  "nova-gfx",
  "nova-heap",
+ "nova-image",
  "nova-kbd",
  "nova-net",
  "nova-nvme",
@@ -90,52 +97,62 @@ dependencies = [
  "nova-ps2",
  "nova-realtek",
  "nova-safety",
+ "nova-sh",
  "nova-tls",
  "nova-usb",
+ "nova-web",
  "nova-x86",
 ]
 
 [[package]]
 name = "nova-net"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-nvme"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-paging"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-pmm"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-bootinfo",
 ]
 
 [[package]]
 name = "nova-ps2"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-realtek"
-version = "0.2.0"
+version = "0.2.5"
 
 [[package]]
 name = "nova-safety"
-version = "0.2.0"
+version = "0.2.5"
+
+[[package]]
+name = "nova-sh"
+version = "0.2.5"
+dependencies = [
+ "nova-crypto",
+ "nova-desktop",
+]
 
 [[package]]
 name = "nova-tls"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-crypto",
 ]
 
 [[package]]
 name = "nova-usb"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "nova-kbd",
  "nova-ps2",
@@ -143,8 +160,18 @@ dependencies = [
 
 [[package]]
 name = "nova-user"
-version = "0.2.0"
+version = "0.2.5"
+dependencies = [
+ "nova-sh",
+]
+
+[[package]]
+name = "nova-web"
+version = "0.2.5"
+dependencies = [
+ "nova-gfx",
+]
 
 [[package]]
 name = "nova-x86"
-version = "0.2.0"
+version = "0.2.5"

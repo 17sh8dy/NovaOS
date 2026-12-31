@@ -70,13 +70,34 @@ pub fn announce(text: &str, error: bool) {
 }
 
 fn outln(text: &str) {
+    // A command whose output goes into a file or another program prints nothing here.
+    let kept = with_running(|r| {
+        r.text.as_mut().is_some_and(|t| {
+            t.push_str(text);
+            t.push('\n');
+            true
+        })
+    });
+    if kept == Some(true) {
+        return;
+    }
     out(text, COLOR_TEXT);
     gui::console_write("\n", COLOR_TEXT);
 }
 
 fn errln(text: &str) {
+    with_running(|r| r.status = 1);
     out(text, COLOR_ERROR);
     gui::console_write("\n", COLOR_TEXT);
+}
+
+/// The end of a command that asked another part of the kernel.
+fn report(r: Result<String, String>) {
+    match r {
+        Ok(t) if t.is_empty() => {}
+        Ok(t) => outln(&t),
+        Err(e) => errln(&e),
+    }
 }
 
 /// Maps typed input onto the line editor's keys. `None` = not for the editor.
@@ -104,9 +125,11 @@ fn edit_key(input: Input) -> Option<EditKey> {
     })
 }
 
-/// Repaints the line being edited: from the prompt's end to the end of the row.
+/// Repaints the line being edited: from the prompt's end to the end of the row. Of a line that is longer, the
+/// part around the cursor is shown.
 fn redraw_line(start: (usize, usize), text: &str, cursor: usize, max: usize) {
-    let text: String = text.chars().take(max).collect();
+    let skip = cursor.saturating_sub(max);
+    let (text, cursor): (String, usize) = (text.chars().skip(skip).take(max).collect(), cursor - skip);
     gui::with_console(|g| {
         g.set_cursor(start.0, start.1);
         g.write_str(&text);
@@ -167,6 +190,20 @@ fn edit_line(editor: &mut LineEditor, prompt: Option<&str>) -> Option<String> {
     let max = cols.saturating_sub(start.0 + 1);
     loop {
         while let Some(input) = ps2::pop_key() {
+            if prompt.is_some() && matches!(input.action, Action::Key(Key::Tab)) && editor.cursor() == editor.text().chars().count() {
+                let (more, choices) = complete(&editor.text());
+                for c in more.chars() {
+                    editor.handle(EditKey::Char(c));
+                }
+                if more.is_empty() && choices.len() > 1 {
+                    // Nothing to add: show what it could be, and the line again below.
+                    out(&alloc::format!("\n{}\n", choices.join("  ")), COLOR_DIM);
+                    gui::console_write(prompt.unwrap_or(""), COLOR_ACCENT);
+                    start = gui::with_console(|g| g.cursor()).unwrap_or((0, 0));
+                }
+                redraw_line(start, &editor.text(), editor.cursor(), max);
+                continue;
+            }
             let Some(key) = edit_key(input) else {
                 if input.ctrl && matches!(input.action, Action::Char('l')) {
                     gui::with_console(|g| g.clear());
@@ -178,8 +215,7 @@ fn edit_line(editor: &mut LineEditor, prompt: Option<&str>) -> Option<String> {
                 }
                 continue;
             };
-            // Typing past the end of the row is ignored (single-row editing).
-            if matches!(key, EditKey::Char(_)) && editor.text().chars().count() >= max {
+            if matches!(key, EditKey::Char(_)) && editor.text().chars().count() >= MAX_LINE {
                 continue;
             }
             match editor.handle(key) {
@@ -204,54 +240,175 @@ fn edit_line(editor: &mut LineEditor, prompt: Option<&str>) -> Option<String> {
     }
 }
 
+/// The longest line that can be typed.
+const MAX_LINE: usize = 1000;
+
+/// What Tab adds to the line, and what the last word could become.
+fn complete(line: &str) -> (String, alloc::vec::Vec<String>) {
+    let at = line.char_indices().rev().find(|(i, c)| matches!(c, ' ' | '|' | ';' | '&' | '<' | '>') && !line[..*i].ends_with('\\')).map_or(0, |(i, _)| i + 1);
+    let (before, word) = (line[..at].trim_end(), line[at..].replace("\\ ", " "));
+    let mut found: alloc::vec::Vec<(String, bool)> = alloc::vec::Vec::new();
+    let is_command = (before.is_empty() || before.ends_with(['|', ';', '&'])) && !word.contains('/');
+    let start = if is_command {
+        let names = commands().map(|(n, _)| n).chain(nova_sh::eval::BUILTINS).chain(nova_sh::tools::NAMES).chain(programs::list().map(|(n, _)| n).filter(|n| *n != "box"));
+        found.extend(names.map(|n| (String::from(n), false)));
+        found.extend(VFS.lock().readdir(crate::bootfiles::COMMANDS).unwrap_or_default().into_iter().map(|e| (String::from(e.name.split('.').next().unwrap_or("")), false)));
+        word.as_str()
+    } else {
+        let (dir, start) = word.rsplit_once('/').map_or((".", word.as_str()), |(d, s)| (if d.is_empty() { "/" } else { d }, s));
+        found.extend(VFS.lock().readdir(&abs(dir)).unwrap_or_default().into_iter().map(|e| (e.name, e.kind == NodeKind::Dir)));
+        start
+    };
+    found.retain(|(n, _)| n.starts_with(start) && (!start.is_empty() || !n.starts_with('.')));
+    found.sort();
+    found.dedup();
+    let Some((name, dir)) = found.first().cloned() else { return (String::new(), alloc::vec::Vec::new()) };
+    // What all of them have in common.
+    let same = found.iter().fold(name.chars().count(), |n, (f, _)| name.chars().zip(f.chars()).take(n).take_while(|(a, b)| a == b).count());
+    let mut more = name.chars().take(same).collect::<String>().split_off(start.len()).replace(' ', "\\ ");
+    if found.len() == 1 {
+        more.push(if dir { '/' } else { ' ' });
+    }
+    (more, found.into_iter().map(|(n, d)| if d { n + "/" } else { n }).collect())
+}
+
 fn mib(bytes: u64) -> u64 {
     bytes >> 20
 }
 
+/// The system's own commands, one to a line: name, what it takes, two blanks, what it does.
 const HELP: &str = "\
-help            this list
-clear           clear the screen
-echo TEXT       print TEXT
-uptime          time since boot
-mem             memory: physical frames and the kernel heap
-cpus            the CPUs
-threads         scheduler statistics
-sleep MS        sleep (tests blocking and the scheduler)
-progs           list the built-in user programs
-run NAME [ARGS] run a program (built-in, /bin/NAME, or a path) and wait
-spawn NAME...   start user programs in the background
-ps              list running user processes
-Files:
-pwd, cd [DIR], ls [DIR], cat FILE, write FILE TEXT, mkdir DIR, rm PATH,
-stat PATH, cp SRC DST    work on the file system (paths may be relative)
-disks           the disks found (SATA, NVMe); mounts / df: mounted file systems
-format DISK erase   create a NovaFS on a disk (DESTROYS the disk)
-install         copy the built-in programs to /bin on the disk
-fscheck         check the disk's file system; sync: write everything out
-usb             USB keyboards and mice attached
-ip              the network card and address (ifconfig, net); dhcp asks again
-ping HOST       echo requests to a name or address; dns NAME looks a name up
-nicreset        reset and restart the network card (Realtek), then run dhcp
-selftest        check the network step by step: router, DNS, ping, http, https
-http ADDRESS    fetch a web page; https ADDRESS: encrypted, certificate checked
-version         kernel version
-panic           deliberately crash the kernel (shows the panic screen)
-lock            lock the screen (asks for a password first if none is set)
-passwd          set or change the login password (on the lock-screen card)
-account         your NovaOS ID, and whether a password and recovery key are set
-setup           first-run setup again (also in Settings, About)
-reboot          restart the machine
-halt            stop everything
-Keys: Left/Right/Home/End/Delete edit, Up/Down browse history,
+Files (paths may be relative; quote names with blanks):
+  write FILE TEXT      put TEXT into a file
+  touch FILE...        make empty files
+  mkdir DIR...         make folders
+  cp SRC... DST        copy files or folders
+  mv SRC... DST        move or rename them
+  del PATH...          move them to the Recycle Bin
+  rm [-r] PATH...      delete at once (-r: folders with what is in them)
+  trash [empty]        what is in the Recycle Bin; empty deletes it for good
+  stat PATH            size and kind
+  edit NAME|FILE       open a file, or a command of your own, in Notes
+Desktop:
+  open THING           an app, a folder, a file, a picture or a web address
+  close APP            close a window; apps lists them
+  apps                 the apps
+  background FILE|none     your own picture behind everything
+  setting [NAME [VALUE]]   every setting, one, or change it: setting accent Violet
+  notify TEXT          a message in the corner
+  screens              the monitors, and what the firmware said about them
+  lock                 lock the screen (asks for a password first if none is set)
+  passwd               set or change the password (on the lock-screen card)
+  account              your NovaOS ID, and whether a password and recovery key are set
+  setup                first-run setup again (also in Settings, About)
+System:
+  sysinfo              this computer at a glance
+  date                 date and time
+  uptime               time since the start
+  mem                  memory: physical frames and the kernel heap
+  cpus                 the CPUs
+  threads              scheduler statistics
+  ps                   running programs
+  progs                the built-in programs
+  sleep MS             wait
+  history              what you typed before
+  clear                clear the screen
+  version              the version
+  usb                  USB keyboards, mice and more
+  disks                the disks found (SATA, NVMe)
+  mounts               mounted file systems and their space
+  format DISK erase    create a NovaFS on a disk (DESTROYS the disk)
+  install              copy the built-in programs to /bin on the disk
+  fscheck              check the disk's file system
+  sync                 write everything to the disk
+  reboot               restart the machine
+  halt                 stop everything
+  panic                crash the kernel on purpose (shows the panic screen)
+Network:
+  ip                   the network card and address
+  dhcp                 ask for an address again
+  ping HOST            is it there?
+  dns NAME             look a name up
+  http ADDRESS         fetch a page as text
+  https ADDRESS        the same, encrypted, certificate checked
+  nicreset             restart the network card (Realtek), then run dhcp
+  selftest             check the network step by step
+Keys: Tab completes, Up/Down browse history, Left/Right/Home/End/Delete edit,
       Ctrl+U kill line, Ctrl+W kill word, Ctrl+C cancel, Ctrl+L clear.";
 
-pub fn execute(line: &str) {
+/// (name, line of [`HELP`]) of every system command.
+fn commands() -> impl Iterator<Item = (&'static str, &'static str)> {
+    HELP.lines().filter(|l| l.starts_with("  ") && !l.starts_with("   ")).filter_map(|l| Some((l.split_whitespace().next()?, l.trim())))
+}
+
+/// A command being run: which thread runs it, whether something went wrong, and what it printed if that is
+/// not to be shown.
+struct Running {
+    thread: usize,
+    status: i64,
+    text: Option<String>,
+}
+
+static RUNNING: SpinLock<alloc::vec::Vec<Running>> = SpinLock::new(alloc::vec::Vec::new());
+
+/// What this thread's command has to do with `f`.
+fn with_running<R>(f: impl FnOnce(&mut Running) -> R) -> Option<R> {
+    let me = sched::current_id();
+    RUNNING.with(|r| r.iter_mut().rev().find(|r| r.thread == me).map(f))
+}
+
+/// Runs a system command: 0, 1 if it failed, 127 if there is none of that name.
+pub fn execute(line: &str) -> i64 {
+    run_command(line, None).0
+}
+
+/// The same, but what it prints comes back instead of being shown (errors are still shown).
+pub fn execute_quietly(line: &str) -> (i64, String) {
+    run_command(line, Some(String::new()))
+}
+
+fn run_command(line: &str, text: Option<String>) -> (i64, String) {
+    let thread = sched::current_id();
+    RUNNING.with(|r| r.push(Running { thread, status: 0, text }));
+    command(line);
+    let done = RUNNING.with(|r| r.iter().rposition(|r| r.thread == thread).map(|i| r.swap_remove(i)));
+    done.map_or((1, String::new()), |r| (r.status, r.text.unwrap_or_default()))
+}
+
+/// "1 file", "2 files".
+fn plural(n: usize, what: &str) -> String {
+    alloc::format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Runs `f` on every path; shows what goes wrong.
+fn each(args: &[String], usage: &str, mut f: impl FnMut(&str) -> Result<(), String>) {
+    if args.is_empty() {
+        errln(usage);
+    }
+    for a in args {
+        if let Err(e) = f(&abs(a)) {
+            errln(&alloc::format!("{a}: {e}"));
+        }
+    }
+}
+
+fn plain(r: nova_fs::Result<()>) -> Result<(), String> {
+    r.map_err(|e| alloc::format!("{e}"))
+}
+
+fn command(line: &str) {
     let mut parts = line.trim().splitn(2, ' ');
     let cmd = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim();
+    let args = nova_sh::split(rest);
+    let first = args.first().map_or("", |a| a.as_str());
     match cmd {
         "" => {}
-        "help" | "?" => outln(HELP),
+        "help" | "?" if first.is_empty() => outln(HELP),
+        "help" | "?" => match commands().find(|(n, _)| *n == first) {
+            Some((_, l)) => outln(l),
+            None => errln(&alloc::format!("no help about '{first}' (try 'help')")),
+        },
         "clear" | "cls" => {
             gui::with_console(|g| g.clear());
         }
@@ -332,7 +489,7 @@ pub fn execute(line: &str) {
         }
         "pwd" => outln(&cwd()),
         "cd" => {
-            let target = abs(if rest.is_empty() { "/" } else { rest });
+            let target = abs(if first.is_empty() { "/" } else { first });
             match VFS.lock().stat(&target) {
                 Ok(s) if s.kind == NodeKind::Dir => {
                     let norm = nova_fs::path::components(&target).map(|c| nova_fs::path::join(&c)).unwrap_or(target);
@@ -343,7 +500,7 @@ pub fn execute(line: &str) {
             }
         }
         "ls" => {
-            let path = abs(if rest.is_empty() { "." } else { rest });
+            let path = abs(if first.is_empty() { "." } else { first });
             let mut vfs = VFS.lock();
             match vfs.readdir(&path) {
                 Ok(entries) => {
@@ -360,7 +517,7 @@ pub fn execute(line: &str) {
                 Err(e) => fs_err(rest, e),
             }
         }
-        "cat" => match VFS.lock().read_file(&abs(rest)) {
+        "cat" => match VFS.lock().read_file(&abs(first)) {
             Ok(data) => {
                 let shown = &data[..data.len().min(MAX_CAT)];
                 outln(String::from_utf8_lossy(shown).trim_end_matches('\n'));
@@ -381,27 +538,67 @@ pub fn execute(line: &str) {
             }
             None => errln("usage: write FILE TEXT"),
         },
-        "mkdir" => match VFS.lock().mkdir(&abs(rest)) {
-            Ok(()) => {}
-            Err(e) => fs_err(rest, e),
-        },
-        "rm" => match VFS.lock().remove(&abs(rest)) {
-            Ok(()) => {}
-            Err(e) => fs_err(rest, e),
-        },
-        "stat" => match VFS.lock().stat(&abs(rest)) {
-            Ok(s) => outln(&alloc::format!("{}: {} bytes ({})", rest, s.size, if s.kind == NodeKind::Dir { "directory" } else { "file" })),
-            Err(e) => fs_err(rest, e),
-        },
-        "cp" => match rest.split_once(' ') {
-            Some((src, dst)) => {
+        "mkdir" => each(&args, "usage: mkdir DIR...", |p| plain(VFS.lock().mkdir(p))),
+        "touch" => each(&args, "usage: touch FILE...", |p| {
+            let mut vfs = VFS.lock();
+            if vfs.stat(p).is_ok() { Ok(()) } else { plain(vfs.write_file(p, b"")) }
+        }),
+        "rm" => {
+            let whole = first == "-r";
+            each(&args[whole as usize..], "usage: rm [-r] PATH...", |p| {
                 let mut vfs = VFS.lock();
-                match vfs.read_file(&abs(src)).and_then(|d| vfs.write_file(&abs(dst.trim()), &d).map(|()| d.len())) {
-                    Ok(n) => outln(&alloc::format!("copied {n} bytes")),
-                    Err(e) => fs_err(src, e),
-                }
+                if whole && !vfs.holds_guarded(p) { nova_fs::trash::remove_tree(&mut vfs, p) } else { plain(vfs.remove(p)) }
+            });
+            crate::desktop::files_changed();
+        }
+        "del" => {
+            each(&args, "usage: del PATH...", |p| nova_fs::trash::trash(&mut VFS.lock(), p).map(|_| ()));
+            crate::desktop::files_changed();
+        }
+        "trash" if first == "empty" => {
+            match nova_fs::trash::empty(&mut VFS.lock()) {
+                Ok(n) => outln(&alloc::format!("deleted {} for good", plural(n, "item"))),
+                Err(e) => errln(&alloc::format!("trash: {e}")),
             }
-            None => errln("usage: cp SRC DST"),
+            crate::desktop::files_changed();
+        }
+        "trash" => {
+            let list = nova_fs::trash::list(&mut VFS.lock());
+            if list.is_empty() {
+                outln("the Recycle Bin is empty");
+            }
+            for i in list {
+                outln(&alloc::format!("  {:<20} from {}", i.name, i.origin));
+            }
+        }
+        "stat" => match VFS.lock().stat(&abs(first)) {
+            Ok(s) => outln(&alloc::format!("{first}: {} bytes ({})", s.size, if s.kind == NodeKind::Dir { "directory" } else { "file" })),
+            Err(e) => fs_err(first, e),
+        },
+        "cp" | "mv" => match args.split_last() {
+            Some((dst, src)) if !src.is_empty() => {
+                let to = abs(dst);
+                for a in src {
+                    let mut vfs = VFS.lock();
+                    let from = abs(a);
+                    let size = vfs.stat(&from).ok().filter(|s| s.kind == NodeKind::File).map(|s| s.size);
+                    let several = src.len() > 1 && !vfs.stat(&to).is_ok_and(|s| s.kind == NodeKind::Dir);
+                    let r = if several {
+                        Err(alloc::format!("{dst} is not a folder"))
+                    } else if cmd == "cp" {
+                        nova_fs::trash::copy(&mut vfs, &from, &to)
+                    } else {
+                        nova_fs::trash::rename(&mut vfs, &from, &to)
+                    };
+                    match (r, size) {
+                        (Ok(_), Some(n)) if cmd == "cp" => outln(&alloc::format!("copied {n} bytes")),
+                        (Ok(p), _) => outln(&alloc::format!("{} is now {p}", if cmd == "cp" { "the copy" } else { a })),
+                        (Err(e), _) => errln(&alloc::format!("{a}: {e}")),
+                    }
+                }
+                crate::desktop::files_changed();
+            }
+            _ => errln(&alloc::format!("usage: {cmd} SRC... DST")),
         },
         "mounts" | "df" => {
             for m in VFS.lock().mounts() {
@@ -491,6 +688,67 @@ pub fn execute(line: &str) {
                 outln(&l);
             }
         }
+        "open" | "edit" | "close" | "background" | "setting" if first.is_empty() && cmd != "setting" => errln(&alloc::format!("usage: {}", commands().find(|(n, _)| *n == cmd).map_or(cmd, |(_, l)| l))),
+        "open" => report(crate::desktop::open_thing(first, &abs(first))),
+        "edit" => {
+            // One's own command by its name, or any file.
+            let own = alloc::format!("{}/{first}", crate::bootfiles::COMMANDS);
+            let here = abs(first);
+            let is_command = nova_sh::tools::is_command_name(first) && VFS.lock().stat(&here).is_err();
+            let path = if is_command { own } else { here };
+            let missing = VFS.lock().stat(&path).is_err();
+            let made = if missing { plain(VFS.lock().write_file(&path, b"")) } else { Ok(()) };
+            report(made.and_then(|()| crate::desktop::edit_file(&path)));
+        }
+        "close" => report(crate::desktop::close_thing(first)),
+        "apps" => {
+            for a in crate::desktop::app_names() {
+                outln(&alloc::format!("  {a}"));
+            }
+        }
+        "background" => {
+            let path = if first == "none" { String::new() } else { abs(first) };
+            if !path.is_empty() && let Err(e) = VFS.lock().stat(&path) {
+                fs_err(first, e);
+            } else if !path.is_empty() && !nova_image::is_picture(&path) {
+                errln(&alloc::format!("{first}: not a PNG, JPEG or BMP picture"));
+            } else {
+                crate::desktop::set_background(&path);
+            }
+        }
+        "setting" => match rest.split_once(' ') {
+            Some((k, v)) => report(crate::desktop::change_setting(k, nova_sh::split(v).join(" ").as_str()).map(|()| String::new())),
+            None => {
+                let text = crate::system::settings().to_text();
+                let mut any = false;
+                for l in text.lines().filter(|l| l.contains(" = ") && !l.starts_with('#') && (rest.is_empty() || l.split_once(" = ").is_some_and(|(k, _)| k == rest))) {
+                    any = true;
+                    outln(l);
+                }
+                if !any {
+                    errln(&alloc::format!("there is no setting called '{rest}' (setting alone lists them)"));
+                }
+            }
+        },
+        "notify" if rest.is_empty() => errln("usage: notify TEXT"),
+        "notify" => crate::desktop::notify_from_shell(rest),
+        "screens" => {
+            for l in crate::desktop::screens() {
+                outln(&l);
+            }
+        }
+        "sysinfo" => {
+            for (a, b) in crate::desktop::system_lines() {
+                outln(&if a.is_empty() { b } else { alloc::format!("  {a:<12} {b}") });
+            }
+        }
+        "date" => outln(&crate::desktop::date_text()),
+        "history" => {
+            let list: alloc::vec::Vec<String> = COMMAND_EDITOR.lock().as_ref().map_or_else(Default::default, |e| e.history().to_vec());
+            for (i, l) in list.iter().enumerate() {
+                outln(&alloc::format!("{:>4}  {l}", i + 1));
+            }
+        }
         "lock" => {
             outln(if crate::auth::is_set() { "locking the screen" } else { "no password yet: choose one on the card" });
             crate::desktop::lock_now();
@@ -519,7 +777,10 @@ pub fn execute(line: &str) {
             crate::smp::halt_other_cpus();
             nova_x86::halt_forever();
         }
-        other => errln(&alloc::format!("unknown command '{other}' (try 'help')")),
+        other => {
+            errln(&alloc::format!("unknown command '{other}' (try 'help')"));
+            with_running(|r| r.status = 127);
+        }
     }
 }
 

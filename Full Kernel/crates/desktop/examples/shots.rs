@@ -55,7 +55,7 @@ fn main() {
         let u = d.m.u;
         let mut files = FilesView::new(2 * u, u);
         files.p = d.p;
-        files.set_listing("/documents", Ok(["letters", "photos"].iter().map(|n| Entry { name: n.to_string(), dir: true, size: 0 }).chain(["notes.txt", "plan.txt"].iter().map(|n| Entry { name: n.to_string(), dir: false, size: 1234 })).collect()));
+        files.set_listing("/documents", Ok(["letters", "photos"].iter().map(|n| Entry { name: n.to_string(), dir: true, size: 0, kept: false }).chain(["notes.txt", "plan.txt"].iter().map(|n| Entry { name: n.to_string(), dir: false, size: 1234, kept: false })).collect()));
         files.key(nova_desktop::apps::Nav::End, 400);
         files.set_preview("plan.txt", Ok(b"Things to do\n- try the new setup\n- write a note\n".to_vec()));
         d.add_window(catalog::FILES, "Files", (700, 400), (420, 60), d.p.panel);

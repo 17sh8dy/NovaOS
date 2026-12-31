@@ -1,0 +1,8 @@
+[package]
+name = "nova-image"
+description = "Pictures: PNG, JPEG and BMP decoding, inflate, and scaling (no_std, no floating point)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

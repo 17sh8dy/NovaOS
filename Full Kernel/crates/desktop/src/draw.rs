@@ -40,6 +40,14 @@ impl Desktop {
         let (on, u) = (self.main_rect(), self.m.u);
         let paper = self.look.paper();
         let wp = &mut self.wallpaper;
+        if let Some(pic) = &self.picture {
+            // Every monitor is filled; what sticks out on two sides is cut off. Nothing is drawn over it.
+            for &m in &self.monitors {
+                wp.cover(pic, m);
+            }
+            self.blur = self.fx.glass.then(|| self.wallpaper.blurred());
+            return;
+        }
         if self.monitors.len() == 1 {
             paper.paint(wp);
         } else {
@@ -197,6 +205,12 @@ impl Desktop {
             self.draw_menu(back, area);
         }
         self.draw_popup(back, area);
+        if let (Some(r), Some(c)) = (self.carry_rect(), &self.carry) {
+            back.fill_round(r, 8 * u, self.p.card, area);
+            back.ring(r, 8 * u, u, self.p.accent, area);
+            back.icon_center(Rect::new(r.x + 6 * u, r.y, 20 * u, r.h), Icon::File, 14, u, self.p.accent_ink, area);
+            back.label_left(Rect::new(r.x + 30 * u, r.y, r.w - 38 * u, r.h), Face::Small, u, self.p.ink, &c.label, area);
+        }
     }
 
     /// An app's coloured tile.

@@ -46,12 +46,20 @@
   Do not show first-run setup by itself (Settings, About still opens it). For a -NoDisks
   kernel, which has nowhere to remember that setup was done and would show it at every start.
 
+.PARAMETER ScreenTest
+  TEST, for tools\ask_screens_test.py: what the firmware does when NovaBoot asks for every monitor. "unlit":
+  only the first card was on; "hang": its driver never comes back; "gone": the picture is lost.
+
+.NOTES
+  Files on the stick that NovaBoot looks at, all optional: NOVA\Pictures and NOVA\Commands (copied into
+  Nova), and NOVA\ALLSCREENS.TXT (see docs\REAL-HARDWARE.md).
+
 .PARAMETER ApPage
   TEST: put the other CPUs' start-up code on this page below 1 MiB (hex page
   number, e.g. 70 = 0x70000) instead of 0x8000, to prove it can live anywhere.
 #>
 param([switch]$DebugBuild, [string]$Fault = '', [switch]$NoDisks, [string]$Safe = '', [switch]$X2Apic, [string]$ApPage = '',
-      [switch]$Password, [string]$TestPassword = '', [switch]$SkipSetup)
+      [switch]$Password, [string]$TestPassword = '', [switch]$SkipSetup, [string]$ScreenTest = '')
 
 # The extra certificate authority for QEMU tests must never reach a real PC.
 if ($NoDisks -or $Safe) { Remove-Item Env:NOVA_TEST_ROOT -ErrorAction SilentlyContinue }
@@ -98,6 +106,7 @@ $buildProfile = if ($DebugBuild) { 'debug' } else { 'release' }
 Push-Location $root
 try {
     & (Join-Path $PSScriptRoot 'build_user.ps1')   # the kernel embeds the user programs
+    if ($ScreenTest) { $env:NOVA_TEST_SCREENS = $ScreenTest } else { Remove-Item Env:NOVA_TEST_SCREENS -ErrorAction SilentlyContinue }
     cargo build @cargoFlags -p nova-boot --target x86_64-unknown-uefi
     if ($LASTEXITCODE -ne 0) { throw 'NovaBoot (bootloader) build failed' }
     foreach ($name in $buildFlags.Keys) {
@@ -123,6 +132,7 @@ try {
     Write-Host "Boot volume ready: $esp ($buildProfile)"
 }
 finally {
+    Remove-Item Env:NOVA_TEST_SCREENS -ErrorAction SilentlyContinue
     foreach ($name in $buildFlags.Keys) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
     Pop-Location
 }

@@ -1,0 +1,9 @@
+[package]
+name = "nova-web"
+description = "Web pages for Vexa: addresses, HTML, a part of CSS, and page layout (no_std, no floating point, no recursion)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-gfx = { path = "../gfx" }

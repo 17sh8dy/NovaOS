@@ -98,6 +98,12 @@ try {
             & (Join-Path $PSScriptRoot 'build.ps1') -Fault deskhang -Safe '3,60,6'
             python -I tools\boot_test.py --shot safe_deskstuck --expect 'NOVA WATCHDOG: DESKTOP STUCK' --expect 'safety: resetting the machine now' --expect-exit
         }
+        foreach ($what in 'unlit', 'hang', 'gone') {
+            Step "asking for every monitor: $what" {
+                & (Join-Path $PSScriptRoot 'build.ps1') -ScreenTest $what
+                python -I tools\ask_screens_test.py $what
+            }
+        }
         Step 'login: locked at boot, wrong/right password, lock, Ctrl+Alt+L, passwd' {
             & (Join-Path $PSScriptRoot 'build.ps1') -TestPassword 'Nova-pass1'
             python -I tools\boot_test.py --fresh-disk --login 'Nova-pass1' --shot login
@@ -112,6 +118,8 @@ try {
     }
     Step 'first run: setup, power cut and resume, password, recovery key, browser, five boots' { python -I tools\first_run_test.py }
     Step 'two monitors' { python -I tools\monitors_test.py }
+    Step 'shell language, own commands, protection, backgrounds' { python -I tools\shell_test.py }
+    Step 'Vexa: pages, forms, pictures, tabs, bad pages' { python -I tools\vexa_test.py }
     Step 'storage 1: format, install, write files' { python -I tools\boot_test.py --fresh-disk --disk-phase 1 }
     Step 'storage 2: reboot, files persist' { python -I tools\boot_test.py --disk-phase 2 }
     Step 'NVMe 1: format, install, write files' { python -I tools\boot_test.py --fresh-disk --disk-phase 1 --disk-kind nvme }

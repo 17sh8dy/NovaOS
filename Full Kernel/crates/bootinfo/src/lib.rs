@@ -27,7 +27,8 @@ pub const MAGIC: u64 = u64::from_le_bytes(*b"NOVABOOT");
 ///
 /// * 1: one screen.
 /// * 2: `more_screens` at the end. The kernel still starts from a version 1 NovaBoot.
-pub const VERSION: u32 = 2;
+/// * 3: `report_*` and `files_*` at the end. The kernel still starts from version 1 and 2.
+pub const VERSION: u32 = 3;
 /// How many screens besides the first one NovaBoot reports at most.
 pub const MORE_SCREENS: usize = 3;
 
@@ -90,16 +91,57 @@ pub struct BootInfo {
     /// (Version 2.) The framebuffers of further monitors; unused entries are all zero. Unlike
     /// `framebuffer`, these are not necessarily mapped by the bootloader's page tables.
     pub more_screens: [Framebuffer; MORE_SCREENS],
+
+    /// (Version 3.) UTF-8 lines about the display cards and monitors the firmware knows.
+    pub report_addr: u64,
+    pub report_len: u64,
+    /// (Version 3.) Physical address of a `[BootFile; files_len]`: files from the boot volume. They and
+    /// the report are in memory the kernel never takes over ([`MemoryKind::AcpiReclaimable`]).
+    pub files_addr: u64,
+    pub files_len: u64,
 }
 
-/// Size of a version 1 [`BootInfo`]: everything before `more_screens`.
+/// Size of a version 1 [`BootInfo`]: everything before `more_screens`; and of version 2.
 const V1_SIZE: usize = core::mem::offset_of!(BootInfo, more_screens);
+const V2_SIZE: usize = core::mem::offset_of!(BootInfo, report_addr);
+
+/// The most files NovaBoot hands over, and the most bytes of one.
+pub const MAX_BOOT_FILES: usize = 96;
+pub const MAX_BOOT_FILE: u64 = 32 << 20;
+
+/// A file NovaBoot read from the boot volume.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BootFile {
+    /// Its name without the folder, UTF-8.
+    pub name: [u8; 96],
+    pub name_len: u32,
+    /// [`BootFile::PICTURE`] or [`BootFile::COMMAND`]: which folder it was in.
+    pub kind: u32,
+    /// Physical address and size.
+    pub addr: u64,
+    pub len: u64,
+}
+
+impl BootFile {
+    /// From `\NOVA\Pictures`.
+    pub const PICTURE: u32 = 1;
+    /// From `\NOVA\Commands`.
+    pub const COMMAND: u32 = 2;
+
+    /// The name, if it is one a file may have.
+    pub fn name(&self) -> Option<&str> {
+        let n = core::str::from_utf8(self.name.get(..self.name_len as usize)?).ok()?;
+        (!n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', '\0'])).then_some(n)
+    }
+}
 
 impl BootInfo {
     /// True if the magic is right and version and size are ones this build understands.
     pub fn is_valid(&self) -> bool {
         let size = match self.version {
             1 => V1_SIZE,
+            2 => V2_SIZE,
             VERSION => core::mem::size_of::<BootInfo>(),
             _ => return false,
         };
@@ -108,9 +150,13 @@ impl BootInfo {
 
     /// A copy in which everything this version of NovaBoot did not fill in is zero.
     pub fn complete(&self) -> BootInfo {
+        // (An older NovaBoot put its shorter structure at the start of a whole zeroed page.)
         let mut b = *self;
         if self.version < 2 {
             b.more_screens = Default::default();
+        }
+        if self.version < 3 {
+            (b.report_addr, b.report_len, b.files_addr, b.files_len) = (0, 0, 0, 0);
         }
         b
     }
@@ -443,8 +489,13 @@ mod tests {
             firmware_revision: 0,
             nx_enabled: 0,
             more_screens: Default::default(),
+            report_addr: 0,
+            report_len: 0,
+            files_addr: 7,
+            files_len: 1,
         };
         assert!(info.is_valid());
+        assert_eq!(info.complete().files_len, 1);
         info.version += 1;
         assert!(!info.is_valid());
 
@@ -453,7 +504,7 @@ mod tests {
         info.framebuffer = screen(0x8000_0000);
         info.more_screens[0] = screen(0x9000_0000);
         info.version = 1;
-        assert!(!info.is_valid(), "the size of version 2 with the number of version 1");
+        assert!(!info.is_valid(), "the size of version 3 with the number of version 1");
         info.size = 168;
         assert_eq!(V1_SIZE, 168);
         assert!(info.is_valid());
@@ -462,10 +513,25 @@ mod tests {
         // Version 2: a mirror of the first screen and one that shares its last page do not count.
         info.version = 2;
         assert!(!info.is_valid());
-        info.size = core::mem::size_of::<BootInfo>() as u32;
+        info.size = V2_SIZE as u32;
+        assert_eq!(V2_SIZE, 312);
         assert!(info.is_valid());
+        assert_eq!((info.complete().files_addr, info.complete().files_len), (0, 0), "version 2 has no files");
         info.more_screens = [screen(0x8000_0000), screen(0x9000_0000), screen(0x8000_0000 + 1920 * 1080 * 4 - 4)];
         let found: std::vec::Vec<u64> = info.complete().screens().map(|s| s.addr).collect();
         assert_eq!(found, [0x8000_0000, 0x9000_0000]);
+    }
+
+    #[test]
+    fn boot_file_names() {
+        let file = |n: &[u8], len: u32| {
+            let mut name = [0; 96];
+            name[..n.len()].copy_from_slice(n);
+            BootFile { name, name_len: len, kind: BootFile::PICTURE, addr: 0, len: 0 }
+        };
+        assert_eq!(file(b"my cat.png", 10).name(), Some("my cat.png"));
+        for (n, len) in [(&b""[..], 0), (b"..", 2), (b"a/b", 3), (b"a\\b", 3), (b"\xff", 1), (b"x", 97)] {
+            assert_eq!(file(n, len).name(), None);
+        }
     }
 }

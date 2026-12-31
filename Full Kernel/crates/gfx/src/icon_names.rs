@@ -67,8 +67,10 @@ pub enum Icon {
     Rocket,
     CircleUser,
     Compass,
+    House,
+    Star,
 }
 
-pub const ICON_COUNT: usize = 63;
+pub const ICON_COUNT: usize = 65;
 /// Icon sizes at UI unit 1; each is followed in the file by the same icon at twice the size.
 pub const ICON_SIZES: [i32; 4] = [14, 18, 22, 32];

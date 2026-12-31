@@ -1,5 +1,6 @@
 Nova's smooth text (crates/gfx/smooth_font.bin) is made from glyph shapes of DejaVu Sans Mono 2.37,
 rendered to anti-aliased bitmaps by tools/make_font.py. The font's own licence text follows.
+The fixed-width letters in crates/gfx/ui_font.bin (made by tools/make_ui_art.py) come from the same font.
 No font file is included, and the bitmaps are not offered under the Bitstream Vera or DejaVu names.
 
 Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved.

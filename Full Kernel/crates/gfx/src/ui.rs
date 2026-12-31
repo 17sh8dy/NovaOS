@@ -28,6 +28,8 @@ pub enum Face {
     Big,
     /// 84 px thin digits: the lock screen's clock.
     Clock,
+    /// 14 px, every character as wide as the others: code on web pages.
+    Mono,
 }
 
 struct FaceData {
@@ -84,6 +86,17 @@ fn glyph_or(f: &FaceData, ch: char) -> Option<Glyph> {
 /// Height of a line of `face`.
 pub fn label_height(face: Face, u: i32) -> i32 {
     face_data(face, u).line
+}
+
+/// Width of `s` in 1/64 pixel (so that words can be added up without rounding each).
+pub fn label_units(face: Face, u: i32, s: &str) -> i32 {
+    let f = face_data(face, u);
+    s.chars().filter_map(|c| glyph_or(&f, c)).map(|g| g.advance).sum()
+}
+
+/// The line above which letters stand, measured from the top of the line.
+pub fn label_ascent(face: Face, u: i32) -> i32 {
+    face_data(face, u).ascent
 }
 
 /// Width of `s` in pixels.
@@ -285,6 +298,23 @@ impl Canvas {
         }
     }
 
+    /// Fills `r` with `src`, its shape kept and its middle shown (what sticks out on two sides is left out).
+    pub fn cover(&mut self, src: &Canvas, r: Rect) {
+        let (sw, sh, w, h) = (src.w as i64, src.h as i64, r.w as i64, r.h as i64);
+        if sw * h <= 0 || sh * w <= 0 {
+            return;
+        }
+        let full = if sw * h > sh * w { Rect::new(0, r.y, (sw * h / sh) as i32, r.h) } else { Rect::new(r.x, 0, r.w, (sh * w / sw) as i32) };
+        let at = Rect::new(r.x + (r.w - full.w) / 2, r.y + (r.h - full.h) / 2, full.w, full.h);
+        self.blit_scaled(src, at, 0, 255, at.w != src.w as i32, r);
+    }
+
+    /// A canvas of ready pixels (`0x00RRGGBB`, `w` in a row).
+    pub fn from_pixels(w: usize, px: alloc::vec::Vec<Color>) -> Canvas {
+        let h = px.len().checked_div(w).unwrap_or(0);
+        Canvas { w, h, px }
+    }
+
     /// A vertical gradient inside a rounded rectangle (app tiles, buttons).
     pub fn fill_round_gradient(&mut self, r: Rect, radius: i32, top: Color, bottom: Color, clip: Rect) {
         let rows = r.intersect(&clip).intersect(&self.bounds());
@@ -420,7 +450,7 @@ fn dither(x: i32, y: i32) -> u32 {
 mod tests {
     use super::*;
 
-    const FACES: [Face; 6] = [Face::Small, Face::Body, Face::Strong, Face::Title, Face::Big, Face::Clock];
+    const FACES: [Face; 7] = [Face::Small, Face::Body, Face::Strong, Face::Title, Face::Big, Face::Clock, Face::Mono];
 
     #[test]
     fn every_face_has_its_letters() {
